@@ -19,6 +19,9 @@ static partial class Program
 
     static int Main(string[] args)
     {
+        // Whatever goes wrong, the radio must go back to Windows: an exception caught here unwinds through Run's
+        // finally, and one on another thread runs the cleanup before the process ends.
+        AppDomain.CurrentDomain.UnhandledException += (s, e) => _cleanup?.Invoke();
         try { return Run(args); }
         catch (Exception e) when (e is BluetoothUnavailable or DriverSwapFailed or HciException)
         {
@@ -26,7 +29,15 @@ static partial class Program
             Pause();
             return 2;
         }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"Failed: {e}");
+            Pause();
+            return 3;
+        }
     }
+
+    static Action? _cleanup;
 
     static int Run(string[] args)
     {
@@ -44,6 +55,7 @@ static partial class Program
                 case "--winrt": winrt = true; break;
                 case "--no-swap": noSwap = true; break;
                 case "--restore": restoreOnly = true; break;
+                case "--state-dir" when i + 1 < args.Length: Environment.SetEnvironmentVariable("MUSE_PAIR_STATE_DIR", args[++i]); break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
                 case "-h" or "--help":
                     Console.WriteLine("""
@@ -63,6 +75,7 @@ static partial class Program
                           --winrt     use Windows' Bluetooth instead (advertises the PC's name)
                           --no-swap   use a radio already on WinUSB (e.g. set with Zadig); leave its driver alone
                           --restore   only give the radio back to Windows (after a crash)
+                          --state-dir DIR   where to keep state (default %LOCALAPPDATA%\\muse-pair)
                         """);
                     return 0;
                 default: Console.Error.WriteLine($"unknown argument: {args[i]} (see --help)"); return 64;
@@ -142,6 +155,7 @@ static partial class Program
                 if (giveBack) DriverSwap.Restore();
             }
         }
+        _cleanup = Cleanup;
         AppDomain.CurrentDomain.ProcessExit += (s, e) => Cleanup();
         // Closing the console window: Windows gives a few seconds, enough to start giving the radio back.
         using var onClose = System.Runtime.InteropServices.PosixSignalRegistration.Create(

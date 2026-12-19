@@ -62,6 +62,8 @@ sealed class HciGattServer : IBackend
     TaskCompletionSource<byte[]>? _cmdWait;
     ushort _cmdOpcode;
     readonly SemaphoreSlim _aclCredits = new(0, int.MaxValue);
+    int _inFlight;                                   // ACL packets the controller hasn't reported done
+    readonly BlockingCollection<byte[]> _aclIn = new();
     int _aclLen = 27;
     int _connHandle = -1;
     int _mtu = Framing.DefaultAttMtu;
@@ -78,7 +80,7 @@ sealed class HciGattServer : IBackend
         _hci = hci; _name = name; _onWrite = onWrite; _onDisconnect = onDisconnect;
         BuildDatabase();
         _hci.Event += OnEvent;
-        _hci.Acl += OnAcl;
+        _hci.Acl += p => _aclIn.Add(p);
     }
 
     // -- UUIDs and bytes ------------------------------------------------------------
@@ -165,6 +167,9 @@ sealed class HciGattServer : IBackend
 
     public Task OpenAsync() => Task.Run(() =>
     {
+        // ACL is handled on its own thread, in order, so the reader threads never block on a reply, and so ACL
+        // that the controller delivers before (on the other pipe) the event of its connection can wait for it.
+        new Thread(() => { foreach (var p in _aclIn.GetConsumingEnumerable()) OnAcl(p); }) { IsBackground = true, Name = "att" }.Start();
         _hci.Start();
         Command(0x0C03);                                                     // Reset
         var ver = Command(0x1001);                                           // Read Local Version Information
@@ -245,7 +250,12 @@ sealed class HciGattServer : IBackend
                 if (p[0] == 0) OnDisconnected(Le16(p, 1), p[3]);
                 break;
             case 0x13: // Number Of Completed Packets
-                for (int i = 0; i < p[0]; i++) _aclCredits.Release(Le16(p, 1 + i * 4 + 2));
+                for (int i = 0; i < p[0]; i++)
+                {
+                    int n = Le16(p, 1 + i * 4 + 2);
+                    lock (_lock) { n = Math.Min(n, _inFlight); _inFlight -= n; }
+                    if (n > 0) _aclCredits.Release(n);
+                }
                 break;
             case 0x3E: // LE Meta
                 if ((p[0] == 0x01 || p[0] == 0x0A) && p[1] == 0) OnConnected(Le16(p, 2));
@@ -271,6 +281,7 @@ sealed class HciGattServer : IBackend
         {
             _connHandle = handle; _mtu = Framing.DefaultAttMtu; _notify = false;
             _l2capBuf.Clear(); _l2capExpected = 0; _prepared.Clear();
+            Monitor.PulseAll(_lock);
         }
         Log.Info($"phone connected (handle {handle})");
     }
@@ -281,6 +292,8 @@ sealed class HciGattServer : IBackend
         {
             if (handle != _connHandle) return;
             _connHandle = -1; _notify = false;
+            // The controller frees a closed connection's buffers without reporting them.
+            if (_inFlight > 0) { _aclCredits.Release(_inFlight); _inFlight = 0; }
         }
         Log.Info($"phone disconnected (reason {reason:x2})");
         // Off this thread: it is the one that delivers the command's completion event.
@@ -301,6 +314,8 @@ sealed class HciGattServer : IBackend
         var data = packet.AsSpan(4);
         lock (_lock)
         {
+            if ((hf & 0xFFF) != _connHandle && _connHandle < 0)
+                Monitor.Wait(_lock, TimeSpan.FromSeconds(2));    // its connection event may still be on its way
             if ((hf & 0xFFF) != _connHandle) return;
             if (pb != 0x01) { _l2capBuf.Clear(); _l2capExpected = data.Length >= 2 ? Le16(data, 0) + 4 : 0; }
             _l2capBuf.AddRange(data.ToArray());
@@ -337,6 +352,11 @@ sealed class HciGattServer : IBackend
                 int n = Math.Min(_aclLen, frame.Length - off);
                 int hf = handle | ((off == 0 ? 0 : 1) << 12);
                 if (!_aclCredits.Wait(TimeSpan.FromSeconds(5))) { Log.Info("no ACL buffer free; dropping"); return; }
+                lock (_lock)
+                {
+                    if (_connHandle != handle) { _aclCredits.Release(); return; }   // gone while we waited
+                    _inFlight++;
+                }
                 _hci.SendAcl([(byte)hf, (byte)(hf >> 8), (byte)n, (byte)(n >> 8), .. frame.AsSpan(off, n)]);
             }
         }

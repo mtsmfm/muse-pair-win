@@ -88,7 +88,6 @@ static class Main_
         FakeHci.Check(advData.Length <= 31 && Convert.ToHexString(advData).Contains("0C245FCF4E31468BCF46EA381C3DDD7F"), "advertisement carries the setup UUID");
         FakeHci.Check(Encoding.UTF8.GetString(scanData).Contains(ident.BleName) && scanData[1] == 0x09, $"scan response names {ident.BleName}");
 
-        hci.Connect();
         var (rx, tx, _, mtu) = hci.Discover(ident.BleName);
         txHandle = tx;
         FakeHci.Check(server.Mtu() == mtu, $"server uses MTU {mtu}");

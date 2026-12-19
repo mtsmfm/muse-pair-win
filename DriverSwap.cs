@@ -18,6 +18,9 @@ static class DriverSwap
     const string StateFile = "driver-swap.json";
     const string BtCompatibleId = @"USB\Class_E0&SubClass_01&Prot_01";
     static readonly Guid UsbDeviceClass = new("88bae032-5a81-49f0-bc3d-a4ff138216d6"); // winusb.inf's class
+    // The interface WinUSB publishes for the radio. winusb.inf alone publishes none for a device without Microsoft
+    // OS descriptors, so this goes in the device's DeviceInterfaceGUIDs before the switch (as Zadig's INFs do).
+    static readonly Guid MusePairInterface = new("4f1c9d52-7b3e-4a86-9c21-6d0e5b8a3f17");
 
     public static bool IsAdmin()
     {
@@ -26,12 +29,20 @@ static class DriverSwap
     }
 
     /// <summary>Starts this exe again as administrator with the same arguments; false if the user said no.</summary>
+    /// <remarks>The elevated copy doesn't see this console's environment and may run as another account (another
+    /// %LOCALAPPDATA%), so the state dir and an SDK token from the environment go along as arguments.</remarks>
     public static bool RelaunchElevated(string[] args)
     {
         try
         {
             var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
             foreach (var a in args) psi.ArgumentList.Add(a);
+            if (!args.Contains("--state-dir")) { psi.ArgumentList.Add("--state-dir"); psi.ArgumentList.Add(State.Dir); }
+            if (!args.Contains("--sdk-token") && Environment.GetEnvironmentVariable("MUSEGADGET_SDK_TOKEN") is string t && t.Trim() != "")
+            {
+                psi.ArgumentList.Add("--sdk-token");
+                psi.ArgumentList.Add(t.Trim());
+            }
             Process.Start(psi);
             return true;
         }
@@ -102,6 +113,11 @@ static class DriverSwap
             if (!SetupDiSetDeviceRegistryPropertyW(set, ref dev, SPDRP_CLASSGUID, cls, (uint)cls.Length))
                 Log.Debug($"setting the class: {Err()}");
             dev.ClassGuid = UsbDeviceClass;
+
+            IntPtr hkey = SetupDiCreateDevRegKeyW(set, ref dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, IntPtr.Zero, IntPtr.Zero);
+            if (hkey == INVALID_HANDLE_VALUE) throw new DriverSwapFailed($"couldn't open the radio's settings: {Err()}");
+            using (var key = RegistryKey.FromHandle(new Microsoft.Win32.SafeHandles.SafeRegistryHandle(hkey, true)))
+                key.SetValue("DeviceInterfaceGUIDs", new[] { MusePairInterface.ToString("B") }, RegistryValueKind.MultiString);
 
             var winusb = FindDriver(set, ref dev, SPDIT_CLASSDRIVER) ?? FindDriver(set, ref dev, SPDIT_COMPATDRIVER)
                 ?? throw new DriverSwapFailed("Windows didn't offer the WinUSB driver for the radio");
@@ -185,7 +201,8 @@ static class DriverSwap
         while (true)
         {
             var guids = MultiSz(instanceId + @"\Device Parameters", "DeviceInterfaceGUIDs").Select(g => Guid.TryParse(g, out var x) ? x : Guid.Empty)
-                .Where(g => g != Guid.Empty).Append(GUID_DEVINTERFACE_WINUSB).Distinct();
+                .Where(g => g != Guid.Empty).Append(MusePairInterface).Append(GUID_DEVINTERFACE_WINUSB)
+                .Append(GUID_DEVINTERFACE_USB_DEVICE).Distinct();   // the last: every USB device has it (libusb opens it)
             foreach (var g in guids)
                 if (InterfacePath(g, instanceId) is string path) return path;
             if (DateTime.UtcNow > until) throw new DriverSwapFailed("the radio's WinUSB interface didn't appear");

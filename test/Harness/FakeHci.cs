@@ -104,7 +104,11 @@ sealed class FakeHci : IHciTransport
     /// <summary>GATT client discovery like a phone's; returns (RX value handle, TX value handle, TX CCCD handle).</summary>
     public (ushort rx, ushort tx, ushort cccd, int mtu) Discover(string expectedName)
     {
-        var mtuResp = Request(0x02, 185, 0);
+        // The first request goes out before the connection event, as it can over USB (ACL and events come on
+        // different pipes): the host must hold it, not drop it.
+        PhoneSend([0x02, 185, 0]);
+        Connect();
+        if (!_attResponses.TryTake(out var mtuResp, 5000)) Check(false, "ACL before the connection event was dropped");
         Check(mtuResp[0] == 0x03, $"MTU exchange answered (server {U16(mtuResp, 1)})");
         int mtu = Math.Min(185, (int)U16(mtuResp, 1));
 

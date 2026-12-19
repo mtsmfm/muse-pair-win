@@ -92,6 +92,12 @@ static class Native
     [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, uint property, byte[] buffer, uint size);
 
+    public const uint DICS_FLAG_GLOBAL = 1, DIREG_DEV = 1;
+
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SetupDiCreateDevRegKeyW(IntPtr set, ref SP_DEVINFO_DATA data, uint scope, uint hwProfile,
+        uint keyType, IntPtr infHandle, IntPtr infSection);
+
     [DllImport("setupapi.dll", SetLastError = true)]
     public static extern bool SetupDiBuildDriverInfoList(IntPtr set, ref SP_DEVINFO_DATA data, uint driverType);
 
@@ -112,6 +118,7 @@ static class Native
     public const uint FILE_ATTRIBUTE_NORMAL = 0x80, FILE_FLAG_OVERLAPPED = 0x40000000;
     public const uint PIPE_TRANSFER_TIMEOUT = 0x03;
     public static readonly Guid GUID_DEVINTERFACE_WINUSB = new("dee824ef-729b-4a0e-9c14-b7117d33a817");
+    public static readonly Guid GUID_DEVINTERFACE_USB_DEVICE = new("a5dcbf10-6530-11d2-901f-00c04fb951ed");
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct WINUSB_SETUP_PACKET

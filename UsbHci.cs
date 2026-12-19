@@ -8,6 +8,8 @@ sealed class UsbHci : IDisposable
 {
     readonly IntPtr _file, _iface;
     readonly byte _evtPipe, _aclIn, _aclOut;
+    readonly int _evtMax, _aclInMax;
+    readonly List<Thread> _readers = new();
     volatile bool _closed;
 
     public event Action<byte[]>? Event;   // one whole HCI event: code, length, parameters
@@ -23,30 +25,42 @@ sealed class UsbHci : IDisposable
             CloseHandle(_file);
             throw new DriverSwapFailed($"WinUSB didn't take the radio: {Err()}");
         }
-        if (!WinUsb_QueryInterfaceSettings(_iface, 0, out var desc)) throw new DriverSwapFailed($"interface: {Err()}");
-        for (byte i = 0; i < desc.bNumEndpoints; i++)
+        try
         {
-            if (!WinUsb_QueryPipe(_iface, 0, i, out var pipe)) continue;
-            bool input = (pipe.PipeId & 0x80) != 0;
-            if (pipe.PipeType == USBD_PIPE_TYPE.Interrupt && input) _evtPipe = pipe.PipeId;
-            else if (pipe.PipeType == USBD_PIPE_TYPE.Bulk && input) _aclIn = pipe.PipeId;
-            else if (pipe.PipeType == USBD_PIPE_TYPE.Bulk) _aclOut = pipe.PipeId;
+            if (!WinUsb_QueryInterfaceSettings(_iface, 0, out var desc)) throw new DriverSwapFailed($"interface: {Err()}");
+            for (byte i = 0; i < desc.bNumEndpoints; i++)
+            {
+                if (!WinUsb_QueryPipe(_iface, 0, i, out var pipe)) continue;
+                bool input = (pipe.PipeId & 0x80) != 0;
+                if (pipe.PipeType == USBD_PIPE_TYPE.Interrupt && input) { _evtPipe = pipe.PipeId; _evtMax = pipe.MaximumPacketSize; }
+                else if (pipe.PipeType == USBD_PIPE_TYPE.Bulk && input) { _aclIn = pipe.PipeId; _aclInMax = pipe.MaximumPacketSize; }
+                else if (pipe.PipeType == USBD_PIPE_TYPE.Bulk) _aclOut = pipe.PipeId;
+            }
+            if (_evtPipe == 0 || _aclIn == 0 || _aclOut == 0)
+                throw new DriverSwapFailed($"the radio's USB interface isn't HCI (pipes {_evtPipe:x2} {_aclIn:x2} {_aclOut:x2})");
         }
-        if (_evtPipe == 0 || _aclIn == 0 || _aclOut == 0)
-            throw new DriverSwapFailed($"the radio's USB interface isn't HCI (pipes {_evtPipe:x2} {_aclIn:x2} {_aclOut:x2})");
+        catch
+        {
+            WinUsb_Free(_iface);   // don't hold the radio open: giving it back needs it closed
+            CloseHandle(_file);
+            throw;
+        }
         Log.Debug($"HCI pipes: events {_evtPipe:x2}, ACL in {_aclIn:x2}, ACL out {_aclOut:x2}");
     }
 
     public void Start()
     {
-        new Thread(() => ReadLoop(_evtPipe, 2, b => b[1], b => Event?.Invoke(b))) { IsBackground = true, Name = "hci-events" }.Start();
-        new Thread(() => ReadLoop(_aclIn, 4, b => b[2] | (b[3] << 8), b => Acl?.Invoke(b))) { IsBackground = true, Name = "hci-acl" }.Start();
+        // One USB packet per read, as Linux's btusb does: a read for more ends only on a short packet, and a
+        // controller needn't send a zero-length one after an HCI packet that fills its last USB packet exactly.
+        _readers.Add(new Thread(() => ReadLoop(_evtPipe, _evtMax, 2, b => b[1], b => Event?.Invoke(b))) { IsBackground = true, Name = "hci-events" });
+        _readers.Add(new Thread(() => ReadLoop(_aclIn, _aclInMax, 4, b => b[2] | (b[3] << 8), b => Acl?.Invoke(b))) { IsBackground = true, Name = "hci-acl" });
+        foreach (var t in _readers) t.Start();
     }
 
     /// <summary>Reads a pipe as a stream of packets with a header of headerLen bytes that gives the body's length.</summary>
-    void ReadLoop(byte pipe, int headerLen, Func<byte[], int> bodyLen, Action<byte[]> deliver)
+    void ReadLoop(byte pipe, int packetSize, int headerLen, Func<byte[], int> bodyLen, Action<byte[]> deliver)
     {
-        var buf = new byte[4096];
+        var buf = new byte[Math.Max(16, packetSize)];
         var pending = new List<byte>();
         while (!_closed)
         {
@@ -90,6 +104,12 @@ sealed class UsbHci : IDisposable
         _closed = true;
         WinUsb_AbortPipe(_iface, _evtPipe);
         WinUsb_AbortPipe(_iface, _aclIn);
+        foreach (var t in _readers)                  // they must be out of WinUSB before its handle goes
+            if (t != Thread.CurrentThread && !t.Join(TimeSpan.FromSeconds(3)))
+            {
+                Log.Info("an HCI reader didn't stop; leaving the radio's handle open");
+                return;
+            }
         WinUsb_Free(_iface);
         CloseHandle(_file);
     }
