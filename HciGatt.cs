@@ -154,7 +154,8 @@ sealed class HciGattServer : IBackend
         {
             var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (_lock) { _cmdWait = tcs; _cmdOpcode = opcode; }
-            _hci.SendCommand([(byte)opcode, (byte)(opcode >> 8), (byte)parameters.Length, .. parameters]);
+            try { _hci.SendCommand([(byte)opcode, (byte)(opcode >> 8), (byte)parameters.Length, .. parameters]); }
+            catch (IOException e) { throw new HciException(e.Message); }
             if (!tcs.Task.Wait(TimeSpan.FromSeconds(5)))
                 throw new HciException($"HCI command {opcode:x4} timed out");
             var ret = tcs.Task.Result;
@@ -169,7 +170,14 @@ sealed class HciGattServer : IBackend
     {
         // ACL is handled on its own thread, in order, so the reader threads never block on a reply, and so ACL
         // that the controller delivers before (on the other pipe) the event of its connection can wait for it.
-        new Thread(() => { foreach (var p in _aclIn.GetConsumingEnumerable()) OnAcl(p); }) { IsBackground = true, Name = "att" }.Start();
+        new Thread(() =>
+        {
+            foreach (var p in _aclIn.GetConsumingEnumerable())
+            {
+                try { OnAcl(p); }
+                catch (Exception e) { Log.Info($"handling the phone's data failed: {e.Message}"); }
+            }
+        }) { IsBackground = true, Name = "att" }.Start();
         _hci.Start();
         Command(0x0C03);                                                     // Reset
         var ver = Command(0x1001);                                           // Read Local Version Information
@@ -357,7 +365,14 @@ sealed class HciGattServer : IBackend
                     if (_connHandle != handle) { _aclCredits.Release(); return; }   // gone while we waited
                     _inFlight++;
                 }
-                _hci.SendAcl([(byte)hf, (byte)(hf >> 8), (byte)n, (byte)(n >> 8), .. frame.AsSpan(off, n)]);
+                try { _hci.SendAcl([(byte)hf, (byte)(hf >> 8), (byte)n, (byte)(n >> 8), .. frame.AsSpan(off, n)]); }
+                catch (IOException e)
+                {
+                    lock (_lock) if (_inFlight > 0) _inFlight--;
+                    _aclCredits.Release();
+                    Log.Info($"sending to the phone failed: {e.Message}");
+                    return;
+                }
             }
         }
         finally { _sendLock.Release(); }

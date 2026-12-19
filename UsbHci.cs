@@ -45,6 +45,9 @@ sealed class UsbHci : IDisposable
             CloseHandle(_file);
             throw;
         }
+        uint timeoutMs = 5000;
+        WinUsb_SetPipePolicy(_iface, _aclOut, PIPE_TRANSFER_TIMEOUT, 4, ref timeoutMs);
+        WinUsb_SetPipePolicy(_iface, 0x00, PIPE_TRANSFER_TIMEOUT, 4, ref timeoutMs);
         Log.Debug($"HCI pipes: events {_evtPipe:x2}, ACL in {_aclIn:x2}, ACL out {_aclOut:x2}");
     }
 
@@ -85,17 +88,28 @@ sealed class UsbHci : IDisposable
         }
     }
 
+    // Sends hold this, and Dispose takes it before freeing WinUSB, so no send runs on a freed handle.
+    readonly object _sendGate = new();
+
     public void SendCommand(byte[] packet)
     {
         var setup = new WINUSB_SETUP_PACKET { RequestType = 0x20, Request = 0, Value = 0, Index = 0, Length = (ushort)packet.Length };
-        if (!WinUsb_ControlTransfer(_iface, setup, packet, (uint)packet.Length, out _, IntPtr.Zero))
-            throw new IOException($"HCI command failed to send: {Err()}");
+        lock (_sendGate)
+        {
+            if (_closed) throw new IOException("the radio is closed");
+            if (!WinUsb_ControlTransfer(_iface, setup, packet, (uint)packet.Length, out _, IntPtr.Zero))
+                throw new IOException($"HCI command failed to send: {Err()}");
+        }
     }
 
     public void SendAcl(byte[] packet)
     {
-        if (!WinUsb_WritePipe(_iface, _aclOut, packet, (uint)packet.Length, out _, IntPtr.Zero))
-            throw new IOException($"ACL write failed: {Err()}");
+        lock (_sendGate)
+        {
+            if (_closed) throw new IOException("the radio is closed");
+            if (!WinUsb_WritePipe(_iface, _aclOut, packet, (uint)packet.Length, out _, IntPtr.Zero))
+                throw new IOException($"ACL write failed: {Err()}");
+        }
     }
 
     public void Dispose()
@@ -104,14 +118,18 @@ sealed class UsbHci : IDisposable
         _closed = true;
         WinUsb_AbortPipe(_iface, _evtPipe);
         WinUsb_AbortPipe(_iface, _aclIn);
+        WinUsb_AbortPipe(_iface, _aclOut);           // ends a write in progress, so the send gate frees up
         foreach (var t in _readers)                  // they must be out of WinUSB before its handle goes
             if (t != Thread.CurrentThread && !t.Join(TimeSpan.FromSeconds(3)))
             {
                 Log.Info("an HCI reader didn't stop; leaving the radio's handle open");
                 return;
             }
-        WinUsb_Free(_iface);
-        CloseHandle(_file);
+        lock (_sendGate)
+        {
+            WinUsb_Free(_iface);
+            CloseHandle(_file);
+        }
     }
 }
 

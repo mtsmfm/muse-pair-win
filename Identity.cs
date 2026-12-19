@@ -16,7 +16,7 @@ static class State
             var env = Environment.GetEnvironmentVariable("MUSE_PAIR_STATE_DIR");
             var dir = string.IsNullOrEmpty(env)
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "muse-pair")
-                : env;
+                : Path.GetFullPath(env);
             Directory.CreateDirectory(dir);
             return dir;
         }

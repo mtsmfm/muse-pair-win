@@ -36,8 +36,14 @@ static class DriverSwap
         try
         {
             var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
-            foreach (var a in args) psi.ArgumentList.Add(a);
-            if (!args.Contains("--state-dir")) { psi.ArgumentList.Add("--state-dir"); psi.ArgumentList.Add(State.Dir); }
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--state-dir") { i++; continue; }   // replaced by the absolute path below
+                psi.ArgumentList.Add(args[i]);
+            }
+            // An elevated process starts in System32, so the state dir has to be absolute.
+            psi.ArgumentList.Add("--state-dir");
+            psi.ArgumentList.Add(State.Dir);
             if (!args.Contains("--sdk-token") && Environment.GetEnvironmentVariable("MUSEGADGET_SDK_TOKEN") is string t && t.Trim() != "")
             {
                 psi.ArgumentList.Add("--sdk-token");
@@ -47,6 +53,17 @@ static class DriverSwap
             return true;
         }
         catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    /// <summary>The radio a previous run moved to WinUSB, if it is still there; forgets one Windows took back.</summary>
+    public static string? PendingOnWinUsb()
+    {
+        var id = Pending();
+        if (id is null) return null;
+        if (string.Equals(ServiceOf(id), "WinUSB", StringComparison.OrdinalIgnoreCase)) return id;
+        Log.Info("Windows has already taken back the radio a previous run lent out");
+        File.Delete(Path.Combine(State.Dir, StateFile));
+        return null;
     }
 
     /// <summary>The radio a previous run moved to WinUSB and hasn't given back, if any.</summary>

@@ -55,7 +55,7 @@ static partial class Program
                 case "--winrt": winrt = true; break;
                 case "--no-swap": noSwap = true; break;
                 case "--restore": restoreOnly = true; break;
-                case "--state-dir" when i + 1 < args.Length: Environment.SetEnvironmentVariable("MUSE_PAIR_STATE_DIR", args[++i]); break;
+                case "--state-dir" when i + 1 < args.Length: Environment.SetEnvironmentVariable("MUSE_PAIR_STATE_DIR", Path.GetFullPath(args[++i])); break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
                 case "-h" or "--help":
                     Console.WriteLine("""
@@ -173,7 +173,7 @@ static partial class Program
             else
             {
                 string id;
-                if (DriverSwap.Pending() is string pending) { id = pending; giveBack = true; Log.Info("using the radio a previous run left on WinUSB"); }
+                if (DriverSwap.PendingOnWinUsb() is string pending) { id = pending; giveBack = true; Log.Info("using the radio a previous run left on WinUSB"); }
                 else if (DriverSwap.FindOnWinUsb() is string onWinUsb) { id = onWinUsb; Log.Info($"using {DriverSwap.Describe(id)}, already on WinUSB"); }
                 else if (noSwap) throw new DriverSwapFailed("--no-swap: no USB Bluetooth radio is on WinUSB");
                 else { giveBack = true; id = DriverSwap.MoveToWinUsb(); }
