@@ -179,10 +179,14 @@ sealed class HciGattServer : IBackend
             }
         }) { IsBackground = true, Name = "att" }.Start();
         _hci.Start();
-        Command(0x0C03);                                                     // Reset
-        var ver = Command(0x1001);                                           // Read Local Version Information
+        try { Command(0x0C03); }                                             // Reset
+        catch (HciException e) { Log.Info($"HCI Reset failed: {e.Message}"); }
+        byte[] ver = [];
+        try { ver = Command(0x1001); }                                       // Read Local Version Information
+        catch (HciException e) { Log.Info($"reading the radio's version failed: {e.Message}"); }
         if (ver.Length >= 9)
             Log.Info($"radio: HCI version {ver[1]}, manufacturer {Le16(ver, 5):x4}, LMP subversion {Le16(ver, 7):x4}");
+        if (ver.Length < 9 || Le16(ver, 5) == 0x0002) ProbeIntel();
         Command(0x0C01, 0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D);    // Set Event Mask (with LE Meta)
         Command(0x2001, 0x45, 0x02, 0, 0, 0, 0, 0, 0);                       // LE Set Event Mask: conn complete, update, data length, enhanced conn
         var buf = Command(0x2002);                                           // LE Read Buffer Size
@@ -223,6 +227,22 @@ sealed class HciGattServer : IBackend
         Command(0x2009, Pad31(scan));
         Command(0x200A, 1);
         Log.Info($"advertising as {_name}");
+    }
+
+    /// <summary>Intel radios start in a bootloader until their driver loads firmware: say which state this one is in.</summary>
+    void ProbeIntel()
+    {
+        try
+        {
+            var v = Command(0xFC05);                                         // Intel Read Version
+            Log.Info($"Intel version: {Convert.ToHexString(v)}");
+            if (v.Length >= 10)
+                Log.Info($"Intel: hw variant {v[2]:x2}, revision {v[3]:x2}, firmware variant {v[4]:x2} " +
+                         (v[4] == 0x06 ? "(bootloader: no firmware loaded)" : v[4] == 0x23 ? "(operational firmware)" : ""));
+        }
+        catch (HciException e) { Log.Info($"Intel Read Version failed: {e.Message}"); }
+        try { Log.Info($"Intel version (TLV): {Convert.ToHexString(Command(0xFC05, 0xFF))}"); }
+        catch (HciException e) { Log.Debug($"Intel Read Version TLV failed: {e.Message}"); }
     }
 
     static byte[] Pad31(byte[] data) { var p = new byte[32]; p[0] = (byte)data.Length; data.CopyTo(p, 1); return p; }

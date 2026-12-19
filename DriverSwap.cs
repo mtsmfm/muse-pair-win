@@ -114,19 +114,14 @@ static class DriverSwap
         IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
         try
         {
-            // Stop the radio first, so the new driver can start on it right away: switching a running device
-            // can leave Windows' driver loaded until a restart. Windows refuses if something holds the radio.
-            int rc = Pnputil("/disable-device", id);
-            if (rc != 0)
-            {
-                Pnputil("/enable-device", id);
-                throw new DriverSwapFailed($"Windows couldn't stop the Bluetooth radio (pnputil exit {rc}); something is " +
-                    "using it. Disconnect Bluetooth devices (headphones, mouse, phone), close apps like Phone Link, and try again.");
-            }
-
             var dev = SP_DEVINFO_DATA.New();
             if (!SetupDiOpenDeviceInfoW(set, id, IntPtr.Zero, 0, ref dev))
                 throw new DriverSwapFailed($"couldn't open the radio: {Err()}");
+            var (hub, port) = HubPort(set, ref dev);
+
+            // As usbipd does: ask Windows to let go of the radio. If something refuses, say who, and go on anyway:
+            // cycling the port below is an unplug, which nothing can refuse.
+            bool removed = QueryAndRemove(dev.DevInst);
 
             // Ask for the drivers in winusb.inf only, even those that don't match the device's IDs (as Device
             // Manager's "Let me pick" does), and in winusb.inf's class.
@@ -152,16 +147,10 @@ static class DriverSwap
                 throw new DriverSwapFailed($"couldn't select WinUSB: {Err()}");
             if (!DiInstallDevice(IntPtr.Zero, set, ref dev, ref winusb, 0, out bool reboot))
                 throw new DriverSwapFailed($"couldn't install WinUSB on the radio: {Err()}");
-            if (reboot) Log.Debug("Windows says a restart is needed for the driver change");
-            rc = Pnputil("/enable-device", id);
-            var until = DateTime.UtcNow.AddSeconds(15);
-            while (!ServiceDevices("WinUSB").Any(x => x.Equals(id, StringComparison.OrdinalIgnoreCase)))
-            {
-                if (DateTime.UtcNow > until)
-                    throw new DriverSwapFailed($"the radio didn't start on WinUSB (enable: pnputil exit {rc}" +
-                        $"{(reboot ? ", Windows wants a restart" : "")}); run with -v for details");
-                Thread.Sleep(500);
-            }
+            if (reboot) Log.Info("Windows wants a restart for the switch; unplugging the radio instead (cycling its USB port)");
+            if (reboot || !removed) CyclePort(hub, port);
+            CM_Setup_DevNode(dev.DevInst, CM_SETUP_DEVNODE_READY);
+            WaitForService(id, "WinUSB", TimeSpan.FromSeconds(20), true);
         }
         catch
         {
@@ -171,6 +160,71 @@ static class DriverSwap
         finally { SetupDiDestroyDeviceInfoList(set); }
         Log.Info("the radio is on WinUSB");
         return id;
+    }
+
+    /// <summary>Asks Windows to stop the device's drivers; logs who refused if something did.</summary>
+    static bool QueryAndRemove(uint devInst)
+    {
+        var name = new char[260];
+        uint cr = CM_Query_And_Remove_SubTreeW(devInst, out int veto, name, (uint)name.Length, CM_REMOVE_NO_RESTART | CM_REMOVE_UI_NOT_OK);
+        if (cr == CR_SUCCESS) { Log.Info("Windows let go of the radio"); return true; }
+        if (cr == CR_REMOVE_VETOED)
+        {
+            string who = new string(name).TrimEnd('\0');
+            string kind = veto >= 0 && veto < VetoTypes.Length ? VetoTypes[veto] : veto.ToString();
+            Log.Info($"Windows won't let go of the radio: refused by {kind}{(who == "" ? "" : $" ({who})")}");
+        }
+        else Log.Info($"asking Windows to let go of the radio failed: CONFIGRET {cr:x}");
+        return false;
+    }
+
+    /// <summary>The USB hub the device is plugged into (its interface path) and the port number on it.</summary>
+    static (string hub, uint port) HubPort(IntPtr set, ref SP_DEVINFO_DATA dev)
+    {
+        var buf = new byte[4];
+        if (!SetupDiGetDeviceRegistryPropertyW(set, ref dev, SPDRP_ADDRESS, out _, buf, 4, out _))
+            throw new DriverSwapFailed($"couldn't find the radio's USB port: {Err()}");
+        uint port = BitConverter.ToUInt32(buf);
+        if (CM_Get_Parent(out uint parent, dev.DevInst, 0) != CR_SUCCESS) throw new DriverSwapFailed("couldn't find the radio's USB hub");
+        var idBuf = new char[512];
+        CM_Get_Device_IDW(parent, idBuf, (uint)idBuf.Length, 0);
+        string hubId = new string(idBuf).TrimEnd('\0');
+        var path = InterfacePath(GUID_DEVINTERFACE_USB_HUB, hubId)
+            ?? throw new DriverSwapFailed($"couldn't open the radio's USB hub ({hubId})");
+        Log.Debug($"radio is on port {port} of {hubId}");
+        return (path, port);
+    }
+
+    /// <summary>Power-cycles a hub port: to Windows, the device was unplugged and plugged back in.</summary>
+    static void CyclePort(string hubPath, uint port)
+    {
+        IntPtr h = CreateFileW(hubPath, GENERIC_WRITE, FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (h == INVALID_HANDLE_VALUE) throw new DriverSwapFailed($"couldn't open the USB hub: {Err()}");
+        try
+        {
+            var p = new byte[8];
+            BitConverter.GetBytes(port).CopyTo(p, 0);
+            if (!DeviceIoControl(h, IOCTL_USB_HUB_CYCLE_PORT, p, 8, p, 8, out _, IntPtr.Zero))
+                throw new DriverSwapFailed($"couldn't cycle the USB port: {Err()}");
+            Log.Info($"cycled USB port {port}");
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>Waits until the device runs on the given service (or, with on false, on any other).</summary>
+    static string WaitForService(string id, string service, TimeSpan timeout, bool on)
+    {
+        var until = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            var current = ServiceOf(id);
+            bool match = current is not null && current.Equals(service, StringComparison.OrdinalIgnoreCase) == on;
+            if (match && ServiceDevices(current!).Any(x => x.Equals(id, StringComparison.OrdinalIgnoreCase))) return current!;
+            if (DateTime.UtcNow > until)
+                throw new DriverSwapFailed(on ? $"the radio didn't start on {service} (its driver: {current ?? "none"})"
+                                              : $"the radio didn't leave {service}");
+            Thread.Sleep(500);
+        }
     }
 
     static SP_DRVINFO_DATA? FindDriver(IntPtr set, ref SP_DEVINFO_DATA dev, uint type)
@@ -205,26 +259,50 @@ static class DriverSwap
             return;
         }
         Log.Info("giving the Bluetooth radio back to Windows");
+        try
+        {
+            // The switch in reverse: let Windows pick its best driver for the radio again, then unplug and replug it
+            // (cycling the port), so the driver starts on a freshly reset radio and loads its firmware.
+            IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                var dev = SP_DEVINFO_DATA.New();
+                if (!SetupDiOpenDeviceInfoW(set, id, IntPtr.Zero, 0, ref dev)) throw new DriverSwapFailed($"couldn't open the radio: {Err()}");
+                var (hub, port) = HubPort(set, ref dev);
+                if (!DiInstallDeviceBest(IntPtr.Zero, set, ref dev, IntPtr.Zero, 0, out bool reboot))
+                    throw new DriverSwapFailed($"couldn't reinstall Windows' driver: {Err()}");
+                Log.Debug($"Windows' driver reinstalled{(reboot ? " (it wants a restart)" : "")}");
+                CyclePort(hub, port);
+                CM_Setup_DevNode(dev.DevInst, CM_SETUP_DEVNODE_READY);
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            var service = WaitForService(id, "WinUSB", TimeSpan.FromSeconds(30), false);
+            File.Delete(Path.Combine(State.Dir, StateFile));
+            Log.Info($"Windows Bluetooth is back (driver: {service})");
+            return;
+        }
+        catch (DriverSwapFailed e) { Log.Info($"{e.Message}; removing the radio and scanning for it instead"); }
+
         if (Pnputil("/remove-device", id) == 3010)
             Log.Info("Windows needs a restart to finish removing the radio; restart Windows if Bluetooth stays off.");
         Pnputil("/scan-devices");
         var until = DateTime.UtcNow.AddSeconds(30);
-        string? service = null;
+        string? back = null;
         while (DateTime.UtcNow < until)
         {
-            service = ServiceOf(id);
-            if (service is not null && !service.Equals("WinUSB", StringComparison.OrdinalIgnoreCase)) break;
+            back = ServiceOf(id);
+            if (back is not null && !back.Equals("WinUSB", StringComparison.OrdinalIgnoreCase)) break;
             Thread.Sleep(1000);
         }
-        if (service is not null && !service.Equals("WinUSB", StringComparison.OrdinalIgnoreCase))
+        if (back is not null && !back.Equals("WinUSB", StringComparison.OrdinalIgnoreCase))
         {
             File.Delete(Path.Combine(State.Dir, StateFile));
-            Log.Info($"Windows Bluetooth is back (driver: {service})");
+            Log.Info($"Windows Bluetooth is back (driver: {back})");
         }
         else
         {
             Log.Info("Windows hasn't taken the radio back yet. If Bluetooth stays off: Device Manager > Action > " +
-                     "Scan for hardware changes, or run this again with --restore.");
+                     "Scan for hardware changes, or run this again with --restore. A restart also brings it back.");
         }
     }
 

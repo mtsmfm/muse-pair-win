@@ -111,6 +111,42 @@ static class Native
     public static extern bool DiInstallDevice(IntPtr hwnd, IntPtr set, ref SP_DEVINFO_DATA data, ref SP_DRVINFO_DATA info,
         uint flags, out bool needReboot);
 
+    // --- Configuration Manager and USB hubs -----------------------------------------------
+
+    public const uint CM_REMOVE_UI_NOT_OK = 0x1, CM_REMOVE_NO_RESTART = 0x2, CM_SETUP_DEVNODE_READY = 0;
+    public const uint CR_SUCCESS = 0, CR_REMOVE_VETOED = 0x17;
+    public const uint SPDRP_ADDRESS = 0x1C;
+    public const uint IOCTL_USB_HUB_CYCLE_PORT = 0x220444;
+    public static readonly Guid GUID_DEVINTERFACE_USB_HUB = new("f18a0e88-c30c-11d0-8815-00a0c906bed8");
+
+    public static readonly string[] VetoTypes = ["unknown", "legacy device", "pending close", "a Windows app",
+        "a Windows service", "an open handle", "a device", "a driver", "illegal device request", "insufficient power",
+        "not disableable", "legacy driver", "insufficient rights", "already removed"];
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint CM_Query_And_Remove_SubTreeW(uint devInst, out int vetoType, char[] vetoName, uint nameLength, uint flags);
+
+    [DllImport("cfgmgr32.dll")]
+    public static extern uint CM_Setup_DevNode(uint devInst, uint flags);
+
+    [DllImport("cfgmgr32.dll")]
+    public static extern uint CM_Get_Parent(out uint parent, uint devInst, uint flags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint CM_Get_Device_IDW(uint devInst, char[] buffer, uint length, uint flags);
+
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool SetupDiGetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, uint property,
+        out uint regType, byte[] buffer, uint size, out uint required);
+
+    [DllImport("newdev.dll", SetLastError = true, EntryPoint = "DiInstallDevice")]
+    public static extern bool DiInstallDeviceBest(IntPtr hwnd, IntPtr set, ref SP_DEVINFO_DATA data, IntPtr noDriverInfo,
+        uint flags, out bool needReboot);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(IntPtr device, uint code, byte[] inBuf, uint inSize, byte[] outBuf, uint outSize,
+        out uint returned, IntPtr overlapped);
+
     // --- WinUSB -----------------------------------------------------------------------
 
     public const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
