@@ -75,7 +75,7 @@ static partial class Program
                           --winrt     use Windows' Bluetooth instead (advertises the PC's name)
                           --no-swap   use a radio already on WinUSB (e.g. set with Zadig); leave its driver alone
                           --restore   only give the radio back to Windows (after a crash)
-                          --state-dir DIR   where to keep state (default %LOCALAPPDATA%\\muse-pair)
+                          --state-dir DIR   where to keep state (default %LOCALAPPDATA%\muse-pair)
                         """);
                     return 0;
                 default: Console.Error.WriteLine($"unknown argument: {args[i]} (see --help)"); return 64;
