@@ -16,7 +16,7 @@ static class Json
 
 static class Log
 {
-    public static bool Verbose;
+    public static bool Verbose = true;   // on while this is being tried on real radios; -q turns it off
     static readonly object Lock = new();
     public static void Info(string msg) { lock (Lock) Console.WriteLine($"{DateTime.Now:HH:mm:ss} {msg}"); }
     public static void Debug(string msg) { if (Verbose) Info(msg); }

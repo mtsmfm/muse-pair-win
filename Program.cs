@@ -57,9 +57,10 @@ static partial class Program
                 case "--restore": restoreOnly = true; break;
                 case "--state-dir" when i + 1 < args.Length: Environment.SetEnvironmentVariable("MUSE_PAIR_STATE_DIR", Path.GetFullPath(args[++i])); break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
+                case "-q" or "--quiet": Log.Verbose = false; break;
                 case "-h" or "--help":
                     Console.WriteLine("""
-                        usage: muse-pair [--sdk-token mgst_...] [--timeout SECONDS] [--force] [-v] [--no-pause]
+                        usage: muse-pair [--sdk-token mgst_...] [--timeout SECONDS] [--force] [-q] [--no-pause]
                                          [--winrt | --no-swap | --restore]
 
                         Opens Bluetooth setup so the Muse app can pair this PC as a Muse gadget, then saves the
