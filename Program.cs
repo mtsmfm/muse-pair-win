@@ -27,7 +27,7 @@ static partial class Program
     {
         string? token = null;
         int timeout = SetupWindowS;
-        bool force = false, noPause = false;
+        bool force = false, noPause = false, noRename = false;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -36,15 +36,21 @@ static partial class Program
                 case "--timeout" when i + 1 < args.Length: timeout = int.Parse(args[++i]); break;
                 case "--force": force = true; break;
                 case "--no-pause": noPause = true; break;
+                case "--no-rename": noRename = true; break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
                 case "-h" or "--help":
                     Console.WriteLine("""
-                        usage: muse-pair [--sdk-token mgst_...] [--timeout SECONDS] [--force] [-v] [--no-pause]
+                        usage: muse-pair [--sdk-token mgst_...] [--timeout SECONDS] [--force] [--no-rename] [-v] [--no-pause]
 
                         Opens Bluetooth setup so the Muse app can pair this PC as a Muse gadget, then saves the
                         device token pair and prints your Muse VMs. The SDK token comes from
                         https://gadgets.muse.ai/settings/sdk-tokens (or $MUSEGADGET_SDK_TOKEN).
                         Saved in %LOCALAPPDATA%\muse-pair (or $MUSE_PAIR_STATE_DIR).
+
+                        The Muse app lists only devices named MuseGadget..., and Windows advertises the PC's
+                        Bluetooth name, so while setup is open this renames the Bluetooth radio (administrator
+                        rights; it offers to restart elevated) and puts the name back afterwards. Bluetooth devices
+                        drop for a moment each time. --no-rename leaves the name alone.
                         """);
                     return 0;
                 default: Console.Error.WriteLine($"unknown argument: {args[i]} (see --help)"); return 64;
@@ -59,6 +65,22 @@ static partial class Program
             Console.WriteLine("Run with --force to pair again (the old tokens stop being used by this tool).");
             Pause();
             return 0;
+        }
+
+        bool admin = RadioName.IsAdmin();
+        if (admin) RadioName.RestoreIfPending(); // a crashed run's rename
+        if (!noRename && !admin)
+        {
+            Console.WriteLine("The Muse app only lists devices whose Bluetooth name starts with \"MuseGadget\".");
+            Console.WriteLine("To rename Bluetooth while setup is open (and put it back after), this needs administrator rights.");
+            Console.Write("Restart as administrator? [Y/n] ");
+            var answer = Console.IsInputRedirected ? "n" : Console.ReadLine()?.Trim().ToLowerInvariant();
+            if (answer is "" or "y" or "yes")
+            {
+                if (RadioName.RelaunchElevated(args)) return 0;
+                Console.WriteLine("Not elevated; going on without renaming Bluetooth.");
+            }
+            noRename = true;
         }
 
         token ??= Environment.GetEnvironmentVariable("MUSEGADGET_SDK_TOKEN");
@@ -95,6 +117,30 @@ static partial class Program
 
         Console.CancelKeyPress += (s, e) => { e.Cancel = true; done.Set(); };
 
+        bool renamed = !noRename && RadioName.Set(ident.BleName);
+        var restoreOnce = new object();
+        bool restored = false;
+        void Restore()
+        {
+            lock (restoreOnce)
+            {
+                if (!renamed || restored) return;
+                restored = true;
+                RadioName.RestoreIfPending();
+            }
+        }
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => Restore();
+        try
+        {
+            return Serve(server, network, controller, ident, token, timeout, completed, done, () => (vms, savedPath));
+        }
+        finally { Restore(); }
+    }
+
+    static int Serve(BleServer server, SystemNetwork network, SetupController controller, Identity ident, string? token,
+        int timeout, ManualResetEventSlim completed, ManualResetEventSlim done,
+        Func<(List<MuseApi.Vm> vms, string? savedPath)> result)
+    {
         server.OpenAsync().GetAwaiter().GetResult();
         network.Start(FirstProbeWaitS);
         if (!network.CachedOnline())
@@ -124,6 +170,7 @@ static partial class Program
         }
 
         Console.WriteLine();
+        var (vms, savedPath) = result();
         Console.WriteLine("Paired.");
         Console.WriteLine($"Saved the device tokens to {savedPath}");
         Console.WriteLine("Keep this file private: it lets anyone act as this gadget on your Muse account.");
