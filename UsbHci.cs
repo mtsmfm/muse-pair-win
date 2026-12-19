@@ -22,8 +22,9 @@ sealed class UsbHci : IDisposable
         if (_file == INVALID_HANDLE_VALUE) throw new DriverSwapFailed($"couldn't open the radio: {Err()}");
         if (!WinUsb_Initialize(_file, out _iface))
         {
+            int code = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
             CloseHandle(_file);
-            throw new DriverSwapFailed($"WinUSB didn't take the radio: {Err()}");
+            throw new DriverSwapFailed($"WinUSB didn't take the radio (error {code}): it may still be on another driver");
         }
         try
         {

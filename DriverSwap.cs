@@ -114,6 +114,16 @@ static class DriverSwap
         IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
         try
         {
+            // Stop the radio first, so the new driver can start on it right away: switching a running device
+            // can leave Windows' driver loaded until a restart. Windows refuses if something holds the radio.
+            int rc = Pnputil("/disable-device", id);
+            if (rc != 0)
+            {
+                Pnputil("/enable-device", id);
+                throw new DriverSwapFailed($"Windows couldn't stop the Bluetooth radio (pnputil exit {rc}); something is " +
+                    "using it. Disconnect Bluetooth devices (headphones, mouse, phone), close apps like Phone Link, and try again.");
+            }
+
             var dev = SP_DEVINFO_DATA.New();
             if (!SetupDiOpenDeviceInfoW(set, id, IntPtr.Zero, 0, ref dev))
                 throw new DriverSwapFailed($"couldn't open the radio: {Err()}");
@@ -142,7 +152,16 @@ static class DriverSwap
                 throw new DriverSwapFailed($"couldn't select WinUSB: {Err()}");
             if (!DiInstallDevice(IntPtr.Zero, set, ref dev, ref winusb, 0, out bool reboot))
                 throw new DriverSwapFailed($"couldn't install WinUSB on the radio: {Err()}");
-            if (reboot) Log.Info("Windows says a restart is needed for the driver change");
+            if (reboot) Log.Debug("Windows says a restart is needed for the driver change");
+            rc = Pnputil("/enable-device", id);
+            var until = DateTime.UtcNow.AddSeconds(15);
+            while (!ServiceDevices("WinUSB").Any(x => x.Equals(id, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (DateTime.UtcNow > until)
+                    throw new DriverSwapFailed($"the radio didn't start on WinUSB (enable: pnputil exit {rc}" +
+                        $"{(reboot ? ", Windows wants a restart" : "")}); run with -v for details");
+                Thread.Sleep(500);
+            }
         }
         catch
         {
