@@ -7,6 +7,6 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../Framing.cs;../../Pairing.cs;../../Setup.cs;../../Identity.cs;../../HciGatt.cs" />
+    <Compile Include="../../Framing.cs;../../Pairing.cs;../../Setup.cs;../../Identity.cs;../../HciGatt.cs;../../Link.cs" />
   </ItemGroup>
 </Project>

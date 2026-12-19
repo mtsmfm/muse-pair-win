@@ -78,7 +78,10 @@ static class MuseApi
 
     public static string ApiRoot(string apiUrlV2) => string.IsNullOrEmpty(apiUrlV2) ? ApiBase : apiUrlV2.TrimEnd('/');
 
-    public record Vm(string VmId, string VmName, bool IsDefault);
+    public record Vm(string VmId, string VmName, bool IsDefault, string Url = "", string AuthToken = "")
+    {
+        public override string ToString() => $"VM {VmId} ({VmName})";   // never the token
+    }
 
     /// <summary>A VM's id: its vm_id, else the first host label of its vm_url (as the SDK's vm_session_id).</summary>
     static string VmSessionId(string vmId, string vmUrl)
@@ -169,7 +172,7 @@ static class MuseApi
                 var url = s("vm_ws_url") != "" ? s("vm_ws_url") : s("vm_url");
                 if (url == "" || s("vm_auth_token") == "") continue;
                 bool isDefault = e["default"] is JsonValue d && d.TryGetValue(out bool b) && b;
-                vms.Add(new Vm(VmSessionId(s("vm_id"), s("vm_url")), s("vm_name"), isDefault));
+                vms.Add(new Vm(VmSessionId(s("vm_id"), s("vm_url")), s("vm_name"), isDefault, url, s("vm_auth_token")));
             }
             Log.Info($"VM fetch: {vms.Count} VMs");
             return (vms, status);

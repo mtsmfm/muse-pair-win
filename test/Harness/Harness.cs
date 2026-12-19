@@ -32,6 +32,7 @@ static class Main_
     static void Main(string[] args)
     {
         if (args.Contains("--hci")) { MainHci(); return; }
+        if (args.Contains("--link")) { MainLink().GetAwaiter().GetResult(); return; }
         Console.Out.Flush();
         var ident = Identity.LoadOrCreate();
         var token = "mgst_" + new string('a', 42) + "A";
@@ -101,5 +102,28 @@ static class Main_
             Thread.Sleep(800);
             Console.WriteLine("END");
         }
+    }
+
+    /// <summary>The device side of a link session over stdin/stdout: "B base64" lines are WebSocket messages.</summary>
+    static async Task MainLink()
+    {
+        // RFC 7748 section 5.2, first X25519 vector
+        var k = Convert.FromHexString("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        var u = Convert.FromHexString("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        if (Convert.ToHexString(X25519.ScalarMult(k, u)).ToLowerInvariant() != "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        { Console.WriteLine("END x25519 vector failed"); return; }
+        Console.WriteLine("X25519OK");
+
+        Task Send(byte[] b) { lock (Console.Out) Console.WriteLine("B " + Convert.ToBase64String(b)); return Task.CompletedTask; }
+        async Task<byte[]?> Recv()
+        {
+            var line = await Task.Run(Console.ReadLine);
+            return line is null || !line.StartsWith("B ") ? null : Convert.FromBase64String(line[2..]);
+        }
+        var session = new LinkSession(Send, Recv, new DeviceDescription("gadget-abc123", "test-pc", "0.1.0"));
+        await session.HandshakeAsync();
+        await session.RegisterAsync();
+        var end = await session.ReadLoopAsync(() => { lock (Console.Out) Console.WriteLine("REGISTERED"); });
+        Console.WriteLine("END " + end);
     }
 }

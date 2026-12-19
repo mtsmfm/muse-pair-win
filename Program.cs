@@ -55,6 +55,8 @@ static partial class Program
                 case "--winrt": winrt = true; break;
                 case "--no-swap": noSwap = true; break;
                 case "--restore": restoreOnly = true; break;
+                case "--connect":
+                    return Connect(args.SkipWhile(a => a != "--connect").Skip(1).FirstOrDefault(a => !a.StartsWith('-')) is string sec && int.TryParse(sec, out int n) ? n : 120);
                 case "--wake": return Wake(args.SkipWhile(a => a != "--wake").Skip(1).FirstOrDefault(a => !a.StartsWith('-')));
                 case "--state-dir" when i + 1 < args.Length: Environment.SetEnvironmentVariable("MUSE_PAIR_STATE_DIR", Path.GetFullPath(args[++i])); break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
@@ -77,6 +79,7 @@ static partial class Program
                           --winrt     use Windows' Bluetooth instead (advertises the PC's name)
                           --no-swap   use a radio already on WinUSB (e.g. set with Zadig); leave its driver alone
                           --restore   only give the radio back to Windows (after a crash)
+                          --connect [SECONDS]   connect to the Muse VM and register this device (default 120 s)
                           --wake [VM_ID]   wake the paired Muse VM (the default one, or VM_ID) and exit
                           --state-dir DIR   where to keep state (default %LOCALAPPDATA%\muse-pair)
                         """);
@@ -235,15 +238,14 @@ static partial class Program
         return 0;
     }
 
-    /// <summary>--wake [VM_ID]: starts the Muse VM with the saved device token (to see what Muse does when woken).</summary>
-    static int Wake(string? vmArg)
+    /// <summary>The saved pairing and its VM list, rotating the device tokens once if the access token is refused.
+    /// Null (after saying why) when there's no pairing or the tokens can't be used.</summary>
+    static (JsonObject rec, string root, List<MuseApi.Vm> vms, int? status)? PairedVms()
     {
-        Console.WriteLine($"muse-pair {Version}");
         var rec = State.Load(PairingFile);
         string s(string k) => rec?[k] is JsonValue v && v.TryGetValue(out string? x) ? x ?? "" : "";
-        if (rec is null || s("access_token") == "") { Console.Error.WriteLine("Not paired yet: run muse-pair first."); Pause(); return 1; }
+        if (rec is null || s("access_token") == "") { Console.Error.WriteLine("Not paired yet: run muse-pair first."); return null; }
         string root = MuseApi.ApiRoot(s("api_url_v2").StartsWith("https://") ? s("api_url_v2") : "");
-
         var (vms, status) = MuseApi.FetchVms(s("access_token"), root);
         if (status == 401)
         {
@@ -253,8 +255,7 @@ static partial class Program
             {
                 Console.Error.WriteLine(rs == 401 ? "The device tokens were refused: pair again (muse-pair --force)."
                     : $"Rotating the device tokens failed (HTTP {rs?.ToString() ?? "none"}).{(rs == 0 ? " They may have rotated anyway; if the next try is refused, pair again." : "")}");
-                Pause();
-                return 1;
+                return null;
             }
             rec["access_token"] = tokens.Value.access;
             rec["refresh_token"] = tokens.Value.refresh;
@@ -263,8 +264,22 @@ static partial class Program
             Log.Info("saved the new device tokens");
             (vms, status) = MuseApi.FetchVms(tokens.Value.access, root);
         }
-        string vmId = vmArg ?? (s("preferred_vm_id") != "" ? s("preferred_vm_id")
-            : (vms.FirstOrDefault(v => v.IsDefault) ?? vms.FirstOrDefault())?.VmId ?? "");
+        return (rec, root, vms, status);
+    }
+
+    static MuseApi.Vm? ChooseVm(JsonObject rec, List<MuseApi.Vm> vms, string? vmArg)
+    {
+        string preferred = vmArg ?? (rec["preferred_vm_id"] is JsonValue v && v.TryGetValue(out string? x) ? x ?? "" : "");
+        return vms.FirstOrDefault(m => preferred != "" && m.VmId == preferred) ?? vms.FirstOrDefault(m => m.IsDefault) ?? vms.FirstOrDefault();
+    }
+
+    /// <summary>--wake [VM_ID]: starts the Muse VM with the saved device token (to see what Muse does when woken).</summary>
+    static int Wake(string? vmArg)
+    {
+        Console.WriteLine($"muse-pair {Version}");
+        if (PairedVms() is not var (rec, root, vms, status)) { Pause(); return 1; }
+        string s(string k) => rec[k] is JsonValue v && v.TryGetValue(out string? x) ? x ?? "" : "";
+        string vmId = vmArg ?? ChooseVm(rec, vms, null)?.VmId ?? "";
         if (vmId == "") { Console.Error.WriteLine($"No VM to wake (VM list: HTTP {status?.ToString() ?? "none"})."); Pause(); return 1; }
         foreach (var vm in vms)
             Console.WriteLine($"  vm_id={vm.VmId}  name={vm.VmName}{(vm.IsDefault ? "  (default)" : "")}{(vm.VmId == vmId ? "  <- waking" : "")}");
@@ -274,6 +289,92 @@ static partial class Program
         Console.WriteLine(ws == 200 ? "Woken (200 also means it was already up)." : "Not woken.");
         Pause();
         return ws == 200 ? 0 : 1;
+    }
+
+    /// <summary>--connect [SECONDS]: connects to the Muse VM as the SDK's gadgets do and registers this device
+    /// (link.register), staying connected for a while (default 120 s, Ctrl+C to end sooner).</summary>
+    static int Connect(int seconds)
+    {
+        Console.WriteLine($"muse-pair {Version}");
+        if (PairedVms() is not var (rec, _, vms, status)) { Pause(); return 1; }
+        var vm = ChooseVm(rec, vms, null);
+        if (vm is null || vm.AuthToken == "") { Console.Error.WriteLine($"No VM to connect to (VM list: HTTP {status?.ToString() ?? "none"})."); Pause(); return 1; }
+        string noiseHost = rec["noise_host"] is JsonValue h && h.TryGetValue(out string? nh) && nh == ServerHosts.NoiseHost ? nh : ServerHosts.NoiseHost;
+        var url = new Uri($"wss://{noiseHost}/v1/noise?vm_id={Uri.EscapeDataString(vm.VmId)}");
+        var ident = Identity.LoadOrCreate();
+        string nodeId = rec["node_id"] is JsonValue n && n.TryGetValue(out string? ni) && ni != "" ? ni : ident.SetupNodeId;
+        var device = new DeviceDescription(nodeId, Environment.MachineName, Version);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        Console.CancelKeyPress += (s, e) => { e.Cancel = true; cts.Cancel(); };
+        using var ws = new System.Net.WebSockets.ClientWebSocket();
+        ws.Options.SetRequestHeader("Authorization", "Bearer " + vm.AuthToken);
+        ws.Options.SetRequestHeader("User-Agent", MuseApi.UserAgent);
+        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+        ws.Options.CollectHttpResponseDetails = true;
+        Log.Info($"connecting to {vm} at {noiseHost}");
+        try
+        {
+            using var openCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            ws.ConnectAsync(url, openCts.Token).GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is System.Net.WebSockets.WebSocketException or OperationCanceledException or HttpRequestException)
+        {
+            int code = (int)ws.HttpStatusCode;
+            Console.Error.WriteLine(code switch
+            {
+                502 or 503 or 504 => $"The VM isn't reachable (HTTP {code}): it is probably asleep. Open the Muse app to wake it, then try again.",
+                401 or 403 => $"The VM refused this device (HTTP {code}).",
+                _ => $"Couldn't connect (HTTP {(code == 0 ? "none" : code)}): {e.Message}",
+            });
+            Pause();
+            return 1;
+        }
+
+        async Task Send(byte[] b) => await ws.SendAsync(b, System.Net.WebSockets.WebSocketMessageType.Binary, true, cts.Token);
+        async Task<byte[]?> Recv()
+        {
+            var buf = new byte[128 * 1024];
+            using var msg = new MemoryStream();
+            while (true)
+            {
+                System.Net.WebSockets.WebSocketReceiveResult r;
+                try { r = await ws.ReceiveAsync(buf, cts.Token); }
+                catch (Exception e) when (e is System.Net.WebSockets.WebSocketException or OperationCanceledException) { return null; }
+                if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) return null;
+                msg.Write(buf, 0, r.Count);
+                if (msg.Length > 4 * 1024 * 1024) throw new LinkProtocolError("message from the VM too large");
+                if (r.EndOfMessage) return msg.ToArray();
+            }
+        }
+
+        var session = new LinkSession(Send, Recv, device);
+        string end;
+        try
+        {
+            session.HandshakeAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            session.RegisterAsync().GetAwaiter().GetResult();
+            end = session.ReadLoopAsync(() =>
+            {
+                Console.WriteLine();
+                Console.WriteLine($"Registered as {nodeId} (\"{device.DisplayName}\"). Look at Settings > Devices in the Muse app now;");
+                Console.WriteLine($"staying connected for up to {seconds} s (Ctrl+C to end).");
+            }).GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is LinkProtocolError or TimeoutException or System.Net.WebSockets.WebSocketException or OperationCanceledException)
+        {
+            end = e.Message;
+        }
+        if (cts.IsCancellationRequested) end = "time is up";
+        try
+        {
+            using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "", closeCts.Token).GetAwaiter().GetResult();
+        }
+        catch (Exception) { }
+        Console.WriteLine($"Disconnected: {end}. {(session.Registered ? "The device registered." : "The device didn't register.")}");
+        Pause();
+        return session.Registered ? 0 : 1;
     }
 
     static (List<MuseApi.Vm>, string?) VerifyAndSave(Credentials credentials, Func<Func<bool>, bool> commit,
