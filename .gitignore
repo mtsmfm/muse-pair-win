@@ -6,3 +6,4 @@ test/pylib/
 test/wheels/
 test/Harness/bin/
 test/Harness/obj/
+__pycache__/
