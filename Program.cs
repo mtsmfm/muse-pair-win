@@ -55,6 +55,7 @@ static partial class Program
                 case "--winrt": winrt = true; break;
                 case "--no-swap": noSwap = true; break;
                 case "--restore": restoreOnly = true; break;
+                case "--wake": return Wake(args.SkipWhile(a => a != "--wake").Skip(1).FirstOrDefault(a => !a.StartsWith('-')));
                 case "--state-dir" when i + 1 < args.Length: Environment.SetEnvironmentVariable("MUSE_PAIR_STATE_DIR", Path.GetFullPath(args[++i])); break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
                 case "-q" or "--quiet": Log.Verbose = false; break;
@@ -76,6 +77,7 @@ static partial class Program
                           --winrt     use Windows' Bluetooth instead (advertises the PC's name)
                           --no-swap   use a radio already on WinUSB (e.g. set with Zadig); leave its driver alone
                           --restore   only give the radio back to Windows (after a crash)
+                          --wake [VM_ID]   wake the paired Muse VM (the default one, or VM_ID) and exit
                           --state-dir DIR   where to keep state (default %LOCALAPPDATA%\muse-pair)
                         """);
                     return 0;
@@ -231,6 +233,47 @@ static partial class Program
             Console.WriteLine($"  vm_id={vm.VmId}  name={vm.VmName}{(vm.IsDefault ? "  (default)" : "")}");
         Pause();
         return 0;
+    }
+
+    /// <summary>--wake [VM_ID]: starts the Muse VM with the saved device token (to see what Muse does when woken).</summary>
+    static int Wake(string? vmArg)
+    {
+        Console.WriteLine($"muse-pair {Version}");
+        var rec = State.Load(PairingFile);
+        string s(string k) => rec?[k] is JsonValue v && v.TryGetValue(out string? x) ? x ?? "" : "";
+        if (rec is null || s("access_token") == "") { Console.Error.WriteLine("Not paired yet: run muse-pair first."); Pause(); return 1; }
+        string root = MuseApi.ApiRoot(s("api_url_v2").StartsWith("https://") ? s("api_url_v2") : "");
+
+        var (vms, status) = MuseApi.FetchVms(s("access_token"), root);
+        if (status == 401)
+        {
+            Log.Info("the access token was refused; rotating the device tokens");
+            var (tokens, rs) = MuseApi.Refresh(s("refresh_token"), s("device_id"), root);
+            if (tokens is null)
+            {
+                Console.Error.WriteLine(rs == 401 ? "The device tokens were refused: pair again (muse-pair --force)."
+                    : $"Rotating the device tokens failed (HTTP {rs?.ToString() ?? "none"}).{(rs == 0 ? " They may have rotated anyway; if the next try is refused, pair again." : "")}");
+                Pause();
+                return 1;
+            }
+            rec["access_token"] = tokens.Value.access;
+            rec["refresh_token"] = tokens.Value.refresh;
+            rec["access_token_saved_at"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            State.Save(PairingFile, rec);
+            Log.Info("saved the new device tokens");
+            (vms, status) = MuseApi.FetchVms(tokens.Value.access, root);
+        }
+        string vmId = vmArg ?? (s("preferred_vm_id") != "" ? s("preferred_vm_id")
+            : (vms.FirstOrDefault(v => v.IsDefault) ?? vms.FirstOrDefault())?.VmId ?? "");
+        if (vmId == "") { Console.Error.WriteLine($"No VM to wake (VM list: HTTP {status?.ToString() ?? "none"})."); Pause(); return 1; }
+        foreach (var vm in vms)
+            Console.WriteLine($"  vm_id={vm.VmId}  name={vm.VmName}{(vm.IsDefault ? "  (default)" : "")}{(vm.VmId == vmId ? "  <- waking" : "")}");
+
+        var (ws, retryAfter) = MuseApi.Wake(s("access_token"), vmId, root);
+        Console.WriteLine($"{DateTime.Now:HH:mm:ss} wake {vmId}: HTTP {ws?.ToString() ?? "no response"}{(retryAfter is null ? "" : $", retry after {retryAfter}")}");
+        Console.WriteLine(ws == 200 ? "Woken (200 also means it was already up)." : "Not woken.");
+        Pause();
+        return ws == 200 ? 0 : 1;
     }
 
     static (List<MuseApi.Vm>, string?) VerifyAndSave(Credentials credentials, Func<Func<bool>, bool> commit,
