@@ -190,8 +190,23 @@ static class DriverSwap
     {
         var id = Pending();
         if (id is null) return;
+        var current = ServiceOf(id);
+        if (current is null)
+        {
+            // Mid-removal (Windows wants a restart to finish it): a restart gives the radio back by itself.
+            Log.Info("Windows is still removing the radio; restart Windows to get Bluetooth back.");
+            return;
+        }
+        if (!current.Equals("WinUSB", StringComparison.OrdinalIgnoreCase))
+        {
+            // The switch never happened: removing the device would only disturb Windows' Bluetooth.
+            Log.Debug($"the radio is still on {current}; nothing to give back");
+            File.Delete(Path.Combine(State.Dir, StateFile));
+            return;
+        }
         Log.Info("giving the Bluetooth radio back to Windows");
-        Pnputil("/remove-device", id);
+        if (Pnputil("/remove-device", id) == 3010)
+            Log.Info("Windows needs a restart to finish removing the radio; restart Windows if Bluetooth stays off.");
         Pnputil("/scan-devices");
         var until = DateTime.UtcNow.AddSeconds(30);
         string? service = null;
