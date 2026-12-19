@@ -96,8 +96,9 @@ static class MuseApi
     {
         var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(body), System.Text.Encoding.UTF8, "application/json"),
+            Content = new ByteArrayContent(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(body)),
         };
+        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");   // as the SDK sends it, no charset
         req.Headers.TryAddWithoutValidation("Authorization", authorization);
         req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
         return req;
@@ -111,6 +112,16 @@ static class MuseApi
             using var req = Post(root + "/vm/wake", "Bearer " + accessToken, new { vm_id = vmId });
             req.Headers.Add("X-API-Version", "1.0.0");
             using var resp = Http.Send(req);
+            if (!resp.IsSuccessStatusCode)
+            {
+                using var reader = new StreamReader(resp.Content.ReadAsStream());
+                var text = reader.ReadToEnd();
+                var headers = string.Join(", ", resp.Headers.Concat(resp.Content.Headers)
+                    .Where(h => h.Key.StartsWith("www-authenticate", StringComparison.OrdinalIgnoreCase)
+                             || h.Key.StartsWith("x-", StringComparison.OrdinalIgnoreCase) || h.Key == "Content-Type")
+                    .Select(h => $"{h.Key}: {string.Join(" ", h.Value)}"));
+                Log.Info($"wake answer: HTTP {(int)resp.StatusCode}; {headers}; body: {(text.Length > 500 ? text[..500] + "..." : text)}");
+            }
             return ((int)resp.StatusCode, resp.Headers.RetryAfter?.ToString());
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException)
