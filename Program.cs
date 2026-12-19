@@ -20,14 +20,19 @@ static partial class Program
     static int Main(string[] args)
     {
         try { return Run(args); }
-        catch (BluetoothUnavailable e) { Console.Error.WriteLine($"Bluetooth: {e.Message}"); Pause(); return 2; }
+        catch (Exception e) when (e is BluetoothUnavailable or DriverSwapFailed or HciException)
+        {
+            Console.Error.WriteLine($"Bluetooth: {e.Message}");
+            Pause();
+            return 2;
+        }
     }
 
     static int Run(string[] args)
     {
         string? token = null;
         int timeout = SetupWindowS;
-        bool force = false, noPause = false;
+        bool force = false, noPause = false, winrt = false, restoreOnly = false, noSwap = false;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -36,27 +41,64 @@ static partial class Program
                 case "--timeout" when i + 1 < args.Length: timeout = int.Parse(args[++i]); break;
                 case "--force": force = true; break;
                 case "--no-pause": noPause = true; break;
+                case "--winrt": winrt = true; break;
+                case "--no-swap": noSwap = true; break;
+                case "--restore": restoreOnly = true; break;
                 case "-v" or "--verbose": Log.Verbose = true; break;
                 case "-h" or "--help":
                     Console.WriteLine("""
                         usage: muse-pair [--sdk-token mgst_...] [--timeout SECONDS] [--force] [-v] [--no-pause]
+                                         [--winrt | --no-swap | --restore]
 
                         Opens Bluetooth setup so the Muse app can pair this PC as a Muse gadget, then saves the
                         device token pair and prints your Muse VMs. The SDK token comes from
                         https://gadgets.muse.ai/settings/sdk-tokens (or $MUSEGADGET_SDK_TOKEN).
                         Saved in %LOCALAPPDATA%\muse-pair (or $MUSE_PAIR_STATE_DIR).
+
+                        The Muse app lists only devices named MuseGadget..., and Windows' Bluetooth advertises the
+                        PC's name. So, as administrator, this moves the USB Bluetooth radio to the in-box WinUSB
+                        driver while setup is open, runs its own BLE stack on it, and gives the radio back to
+                        Windows afterwards. Windows Bluetooth is off meanwhile.
+
+                          --winrt     use Windows' Bluetooth instead (advertises the PC's name)
+                          --no-swap   use a radio already on WinUSB (e.g. set with Zadig); leave its driver alone
+                          --restore   only give the radio back to Windows (after a crash)
                         """);
                     return 0;
                 default: Console.Error.WriteLine($"unknown argument: {args[i]} (see --help)"); return 64;
             }
         }
         _pause = !noPause;
-
         Console.WriteLine($"muse-pair {Version}");
+
+        bool admin = DriverSwap.IsAdmin();
+        if ((restoreOnly || !winrt) && !admin)
+        {
+            if (!restoreOnly)
+            {
+                Console.WriteLine("The Muse app only lists devices named \"MuseGadget...\", which Windows' Bluetooth can't advertise.");
+                Console.WriteLine("This lends the Bluetooth radio to its own BLE stack while setup is open, which needs administrator rights.");
+            }
+            Console.Write("Restart as administrator? [Y/n] ");
+            var answer = Console.IsInputRedirected ? "n" : Console.ReadLine()?.Trim().ToLowerInvariant();
+            if (answer is "" or "y" or "yes" && DriverSwap.RelaunchElevated(args)) return 0;
+            if (restoreOnly) return 1;
+            Console.WriteLine("Going on with Windows' Bluetooth (it advertises this PC's name; the app may not list it).");
+            winrt = true;
+        }
+        if (restoreOnly)
+        {
+            if (DriverSwap.Pending() is null) Console.WriteLine("Nothing to give back.");
+            DriverSwap.Restore();
+            Pause();
+            return 0;
+        }
+
         if (State.Load(PairingFile) is not null && !force)
         {
             Console.WriteLine($"Already paired: {Path.Combine(State.Dir, PairingFile)}");
             Console.WriteLine("Run with --force to pair again (the old tokens stop being used by this tool).");
+            if (DriverSwap.Pending() is not null) DriverSwap.Restore();
             Pause();
             return 0;
         }
@@ -80,41 +122,82 @@ static partial class Program
         var completed = new ManualResetEventSlim();
         var done = new ManualResetEventSlim();
         SetupController? controller = null;
-        var server = new BleServer(ident.BleName, p => controller!.OnWrite(p), () => controller!.OnDisconnect());
         var network = new SystemNetwork();
         List<MuseApi.Vm> vms = [];
         string? savedPath = null;
+        Action<byte[]> onWrite = p => controller!.OnWrite(p);
+        Action onDisconnect = () => controller!.OnDisconnect();
 
-        controller = new SetupController(pairing, ident, Version, server, network,
-            (cred, commit) => (vms, savedPath) = VerifyAndSave(cred, commit, ident.SetupNodeId, token),
-            () =>
+        UsbHci? usb = null;
+        bool giveBack = false;
+        var cleanupLock = new object();
+        bool cleaned = false;
+        void Cleanup()
+        {
+            lock (cleanupLock)
             {
-                completed.Set();
-                Task.Delay(ShutdownDelayMs).ContinueWith(_ => done.Set());
-            });
-
+                if (cleaned) return;
+                cleaned = true;
+                usb?.Dispose();
+                if (giveBack) DriverSwap.Restore();
+            }
+        }
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => Cleanup();
+        // Closing the console window: Windows gives a few seconds, enough to start giving the radio back.
+        using var onClose = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+            System.Runtime.InteropServices.PosixSignal.SIGHUP, _ => Cleanup());
         Console.CancelKeyPress += (s, e) => { e.Cancel = true; done.Set(); };
 
-        server.OpenAsync().GetAwaiter().GetResult();
-        network.Start(FirstProbeWaitS);
-        if (!network.CachedOnline())
-            Console.WriteLine("Warning: api.muse.ai isn't reachable yet; pairing needs the internet at the end.");
-        controller.Start();
-        server.StartAdvertising();
+        try
+        {
+            IBackend backend;
+            if (winrt)
+            {
+                if (admin && DriverSwap.Pending() is not null) DriverSwap.Restore();
+                backend = new BleServer(ident.BleName, onWrite, onDisconnect);
+            }
+            else
+            {
+                string id;
+                if (DriverSwap.Pending() is string pending) { id = pending; giveBack = true; Log.Info("using the radio a previous run left on WinUSB"); }
+                else if (DriverSwap.FindOnWinUsb() is string onWinUsb) { id = onWinUsb; Log.Info($"using {DriverSwap.Describe(id)}, already on WinUSB"); }
+                else if (noSwap) throw new DriverSwapFailed("--no-swap: no USB Bluetooth radio is on WinUSB");
+                else { giveBack = true; id = DriverSwap.MoveToWinUsb(); }
+                var path = DriverSwap.WaitForDevicePath(id, TimeSpan.FromSeconds(20));
+                usb = new UsbHci(path);
+                backend = new HciGattServer(new UsbHciTransport(usb), ident.BleName, onWrite, onDisconnect);
+            }
 
-        Console.WriteLine();
-        Console.WriteLine($"Bluetooth setup is open for {timeout / 60} minutes.");
-        Console.WriteLine("In the Muse app: Settings > Devices (turn on Developer mode > Allow community devices first),");
-        Console.WriteLine($"then pick \"{ident.BleName}\" (it may show under this PC's Bluetooth name instead).");
-        if (token is null)
-            Console.WriteLine("No SDK token: the device pairs now, but gadgets without a token will stop pairing.");
-        Console.WriteLine("Ctrl+C to cancel.");
-        Console.WriteLine();
+            controller = new SetupController(pairing, ident, Version, backend, network,
+                (cred, commit) => (vms, savedPath) = VerifyAndSave(cred, commit, ident.SetupNodeId, token),
+                () =>
+                {
+                    completed.Set();
+                    Task.Delay(ShutdownDelayMs).ContinueWith(_ => done.Set());
+                });
 
-        done.Wait(TimeSpan.FromSeconds(timeout));
-        controller.Stop();
-        network.Stop();
-        server.Stop();
+            backend.OpenAsync().GetAwaiter().GetResult();
+            network.Start(FirstProbeWaitS);
+            if (!network.CachedOnline())
+                Console.WriteLine("Warning: api.muse.ai isn't reachable yet; pairing needs the internet at the end.");
+            controller.Start();
+            backend.StartAdvertising();
+
+            Console.WriteLine();
+            Console.WriteLine($"Bluetooth setup is open for {timeout / 60} minutes.");
+            Console.WriteLine("In the Muse app: Settings > Devices (turn on Developer mode > Allow community devices first),");
+            Console.WriteLine($"then pick \"{ident.BleName}\"{(winrt ? " (it may show under this PC's Bluetooth name instead)" : "")}.");
+            if (token is null)
+                Console.WriteLine("No SDK token: the device pairs now, but gadgets without a token will stop pairing.");
+            Console.WriteLine("Ctrl+C to cancel.");
+            Console.WriteLine();
+
+            done.Wait(TimeSpan.FromSeconds(timeout));
+            controller.Stop();
+            network.Stop();
+            backend.Stop();
+        }
+        finally { Cleanup(); }
 
         if (!completed.IsSet)
         {

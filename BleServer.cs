@@ -9,7 +9,7 @@ namespace MusePair;
 
 sealed class BluetoothUnavailable(string message) : Exception(message);
 
-sealed class BleServer : ITransport
+sealed class BleServer : IBackend
 {
     static readonly Guid ServiceUuid = Guid.Parse("7fdd3d1c-38ea-46cf-8b46-314ecf5f240c");
     static readonly Guid RxUuid = Guid.Parse("4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01");

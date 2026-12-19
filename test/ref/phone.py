@@ -7,8 +7,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 sys.path.insert(0, os.path.dirname(__file__))
 import sdk_pairing as P
 
-harness = sys.argv[1]
-proc = subprocess.Popen([harness], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+harness = sys.argv[1:]
+proc = subprocess.Popen(harness, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 def send(obj):
     raw = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
