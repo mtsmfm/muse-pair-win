@@ -6,7 +6,7 @@ Windows PC を Muse ガジェットとして Bluetooth でペアリングし、�
 最初の目的は、アイドルで止まった Muse の VM を、デバイストークンで `POST /vm/wake` を叩いて外から起こすことだった。
 ペアリングまでは成功したが、**wake はサーバーがまだデバイストークンを受け付けないため不可**（2026-12-20 時点）。詳しくは「分かったこと」を参照。
 
-- 対象: Muse Gadget SDK（https://github.com/meta/muse-gadget-sdk 、Apache-2.0）の pairing v5 / Device API / Muse Link
+- 対象: Muse Gadget SDK（[meta/muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk)、Apache-2.0）の pairing v5 / Device API / Muse Link
 - 動作確認: Windows 11 + Intel AX200（`USB\VID_8087&PID_0029`）で 2026-12-20 にペアリング成功
 - 個人利用のための試作。SDK トークンは個人・非商用向け
 
@@ -19,7 +19,7 @@ muse-pair --connect [SECONDS]
 muse-pair --wake [VM_ID]
 ```
 
-1. https://gadgets.muse.ai/settings/sdk-tokens で SDK トークンを発行する（`--sdk-token` か `$MUSEGADGET_SDK_TOKEN`）。
+1. [gadgets.muse.ai の SDK トークン設定](https://gadgets.muse.ai/settings/sdk-tokens)で SDK トークンを発行する（`--sdk-token` か `$MUSEGADGET_SDK_TOKEN`）。
 2. `muse-pair.exe` を実行する。管理者でなければ UAC で自分を昇格して再実行する。
 3. USB の Bluetooth アダプタを一時的に WinUSB に切り替え、自前の BLE スタックで `MuseGadgetXXXXXX` として広告する。
    この間 Windows の Bluetooth は使えない。
@@ -124,23 +124,23 @@ usbipd-win がデバイスを奪うときの手順をまねた。
 ### 6. VM を起こす（wake）は、今はできない
 
 - `POST /vm/wake`（デバイストークン）は **401** `{"title":"Authentication Error"}`。
-- SDK の PR #798（2026-12-16 マージ）に明記されている:
+- SDK の [PR #798](https://github.com/meta/muse-gadget-sdk/pull/798)（2026-12-16 マージ）に明記されている:
   > The server does not accept device tokens on `/vm/wake` yet, so devices currently get `401`/`403`
   
-  SDK の wake 実装（PR #715）は、サーバーが対応する日に備えて先に入っているだけ。
+  SDK の wake 実装（[PR #715](https://github.com/meta/muse-gadget-sdk/pull/715)）は、サーバーが対応する日に備えて先に入っているだけ。
 - 寝ている VM には Muse Link もつながらない（`/v1/noise` の upgrade が **502**）。つなぎに行っても起きなかった（3 回試行）。
-- 関連 issue: #529（fetch_vms は通るのに 502）、#701（ガジェットがつながっていても VM が SUSPENDED になる。公式な起こし方を質問中）。
+- 関連 issue: [#529](https://github.com/meta/muse-gadget-sdk/issues/529)（fetch_vms は通るのに 502）、[#701](https://github.com/meta/muse-gadget-sdk/issues/701)（ガジェットがつながっていても VM が SUSPENDED になる。公式な起こし方を質問中）。
 - Web 版が使う `https://muse.ai/api/hatch/vm/wake` はブラウザのセッション Cookie（アカウント全体の権限）が要る。
-  SDK の範囲外なので使わない。デバイストークンでは 403（#701 の報告）。
-- Cloudflare Worker でガジェットを作る例（MuseKnock、SDK の `pebble_ring_bridge.py`）も、起きている VM にメッセージを送るだけで、
+  SDK の範囲外なので使わない。デバイストークンでは 403（[#701 の報告](https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7606534602)）。
+- Webhook を受けてガジェットとして Muse に送る例（Cloudflare Worker の [MuseKnock](https://github.com/Code-Hex/MuseKnock)、SDK の [`pebble_ring_bridge.py`](https://github.com/meta/muse-gadget-sdk/blob/main/linux/examples/pebble_ring_bridge.py)）も、起きている VM にメッセージを送るだけで、
   寝ている VM を起こす仕組みはない（届かなければ溜めて、あとで送り直す）。
 
-対応したかどうかは、#701 への返答か、SDK の `muse_api.py` / AGENTS.md の wake の説明の変化で分かるはず。
+対応したかどうかは、[#701](https://github.com/meta/muse-gadget-sdk/issues/701) への返答か、SDK の `muse_api.py` / AGENTS.md の wake の説明の変化で分かるはず。
 対応したら `muse-pair --wake` で確かめられる。
 
 ### 7. 当面の回避策: Muse の定期タスク
 
-#701 のコメント（https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7621778942）を参考に、
+[#701 のコメント](https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7621778942)を参考に、
 Muse に口頭で「数分おきに、通知なしで見回る」定期タスクを組んでもらった。
 
 - 実際の間隔は 8 分。VM は起きたままにはならないが、定期タスクがサーバー側から 8 分ごとに VM を起こす。
