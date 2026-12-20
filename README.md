@@ -1,16 +1,20 @@
 # muse-pair-win
 
-Windows PC を Muse ガジェットとして Bluetooth でペアリングし、デバイストークンを取るための単体 exe（`muse-pair.exe`）と、
-その過程で分かったことの備忘録。
+**English** · [日本語](README.ja.md)
 
-最初の目的は、アイドルで止まった Muse の VM を、デバイストークンで `POST /vm/wake` を叩いて外から起こすことだった。
-ペアリングまでは成功したが、**wake はサーバーがまだデバイストークンを受け付けないため不可**（2026-12-20 時点）。詳しくは「分かったこと」を参照。
+A single-file exe (`muse-pair.exe`) that pairs a Windows PC over Bluetooth as a Muse gadget to get device tokens,
+plus notes on what we learned along the way.
 
-- 対象: Muse Gadget SDK（[meta/muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk)、Apache-2.0）の pairing v5 / Device API / Muse Link
-- 動作確認: Windows 11 + Intel AX200（`USB\VID_8087&PID_0029`）で 2026-12-20 にペアリング成功
-- 個人利用のための試作。SDK トークンは個人・非商用向け
+The original goal was to wake a Muse VM that had gone idle, from outside, by calling `POST /vm/wake` with a device
+token. Pairing works, but **wake does not: the server doesn't accept device tokens yet** (as of 2026-12-20). See
+"What we learned" below.
 
-## 使い方
+- Built on: the Muse Gadget SDK ([meta/muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk), Apache-2.0):
+  pairing v5, the Device API and Muse Link
+- Tested: paired on Windows 11 with an Intel AX200 (`USB\VID_8087&PID_0029`) on 2026-12-20
+- A prototype for personal use. SDK tokens are for personal, non-commercial use
+
+## Usage
 
 ```
 muse-pair [--sdk-token mgst_...] [--timeout SECONDS] [--force] [-q] [--no-pause]
@@ -19,142 +23,164 @@ muse-pair --connect [SECONDS]
 muse-pair --wake [VM_ID]
 ```
 
-1. [gadgets.muse.ai の SDK トークン設定](https://gadgets.muse.ai/settings/sdk-tokens)で SDK トークンを発行する（`--sdk-token` か `$MUSEGADGET_SDK_TOKEN`）。
-2. `muse-pair.exe` を実行する。管理者でなければ UAC で自分を昇格して再実行する。
-3. USB の Bluetooth アダプタを一時的に WinUSB に切り替え、自前の BLE スタックで `MuseGadgetXXXXXX` として広告する。
-   この間 Windows の Bluetooth は使えない。
-4. Muse アプリのガジェット追加からこの PC を選び、ペアリングを完了する。
-5. アダプタを Windows のドライバに戻し、トークンを保存して VM の一覧を表示する。
+1. Create an SDK token in [the SDK token settings on gadgets.muse.ai](https://gadgets.muse.ai/settings/sdk-tokens)
+   (pass it with `--sdk-token` or `$MUSEGADGET_SDK_TOKEN`).
+2. Run `muse-pair.exe`. If it isn't running as administrator, it relaunches itself elevated through UAC.
+3. It moves the USB Bluetooth adapter to WinUSB for a while and advertises as `MuseGadgetXXXXXX` from its own BLE
+   stack. Windows Bluetooth is unavailable meanwhile.
+4. In the Muse app, add a gadget, pick this PC and finish pairing.
+5. It gives the adapter back to its Windows driver, saves the tokens and lists your VMs.
 
-| オプション | 内容 |
+| Option | What it does |
 | --- | --- |
-| `--winrt` | Windows 標準の Bluetooth（WinRT GATT サーバー）を使う。PC 名で広告されるので Muse アプリには出ない |
-| `--no-swap` | すでに WinUSB になっているアダプタ（Zadig などで設定）を使い、ドライバに触らない |
-| `--restore` | アダプタを Windows に戻すだけ（途中で落ちたとき用） |
-| `--connect [SECONDS]` | VM に Muse Link でつなぎ、ガジェットとして登録する（既定 120 秒）。これで Muse の Devices 一覧に出る |
-| `--wake [VM_ID]` | 既定の VM（または VM_ID）に `POST /vm/wake` を送る。現状は 401 |
-| `--force` | ペアリング済みでもやり直す |
-| `-q` | ログを減らす（既定は詳細ログ） |
-| `--state-dir DIR` | 状態の保存先（既定 `%LOCALAPPDATA%\muse-pair`、または `$MUSE_PAIR_STATE_DIR`） |
+| `--winrt` | Use Windows' own Bluetooth (WinRT GATT server). It advertises the PC's name, so the Muse app won't list it |
+| `--no-swap` | Use an adapter already on WinUSB (set up with Zadig, say) and leave its driver alone |
+| `--restore` | Only give the adapter back to Windows (after a crash) |
+| `--connect [SECONDS]` | Connect to the VM over Muse Link and register as a gadget (default 120 s). This makes it show in Muse's Devices list |
+| `--wake [VM_ID]` | Send `POST /vm/wake` for the default VM (or VM_ID). Currently 401 |
+| `--force` | Pair again even if already paired |
+| `-q` | Log less (detailed logs are the default) |
+| `--state-dir DIR` | Where to keep state (default `%LOCALAPPDATA%\muse-pair`, or `$MUSE_PAIR_STATE_DIR`) |
 
-保存するファイル（**秘密情報を含むので共有しない**）:
+Files it saves (**they hold secrets; don't share them**):
 
-- `identity.json`: このデバイスの鍵
-- `pairing.json`: デバイストークン（アクセス / リフレッシュ）と device_id
-- `driver-swap.json`: ドライバ切り替え中だけ存在する。元のドライバへ戻すための記録
+- `identity.json`: this device's keys
+- `pairing.json`: the device tokens (access / refresh) and device_id
+- `driver-swap.json`: exists only while the driver is switched; records how to restore the original driver
 
-## 構成
+## Layout
 
-| ファイル | 内容 |
+| File | Contents |
 | --- | --- |
-| `Program.cs` | 引数、全体の流れ、`--connect` / `--wake`、終了時の後片付け |
-| `Pairing.cs` / `Framing.cs` / `Setup.cs` | SDK pairing v5 のデバイス側（GATT のセットアップサービス、分割、鍵交換、トークン受け取り） |
-| `Identity.cs` | デバイス鍵、Device API（`fetch_vms`、`vm/wake`、`device_token/refresh`） |
-| `BleServer.cs` | WinRT GATT サーバー版（`--winrt`） |
-| `DriverSwap.cs` | アダプタのドライバを WinUSB と元のドライバの間で切り替える |
-| `UsbHci.cs` | WinUSB 越しの HCI トランスポート（コマンド / イベント / ACL） |
-| `HciGatt.cs` | 自前の最小 BLE ペリフェラル（広告、L2CAP、ATT/GATT サーバー） |
-| `Link.cs` | Muse Link: X25519、Noise_XX_25519_AESGCM_SHA256、protobuf の封筒、`link.register` |
-| `Native.cs` | SetupAPI / newdev / cfgmgr32 / WinUSB / DeviceIoControl の P/Invoke |
+| `Program.cs` | Arguments, the overall flow, `--connect` / `--wake`, cleanup on exit |
+| `Pairing.cs` / `Framing.cs` / `Setup.cs` | The device side of SDK pairing v5 (GATT setup service, chunking, key exchange, receiving tokens) |
+| `Identity.cs` | Device keys and the Device API (`fetch_vms`, `vm/wake`, `device_token/refresh`) |
+| `BleServer.cs` | The WinRT GATT server version (`--winrt`) |
+| `DriverSwap.cs` | Switches the adapter's driver between WinUSB and the original |
+| `UsbHci.cs` | HCI transport over WinUSB (commands / events / ACL) |
+| `HciGatt.cs` | A minimal BLE peripheral of its own (advertising, L2CAP, ATT/GATT server) |
+| `Link.cs` | Muse Link: X25519, Noise_XX_25519_AESGCM_SHA256, protobuf envelopes, `link.register` |
+| `Native.cs` | P/Invoke for SetupAPI / newdev / cfgmgr32 / WinUSB / DeviceIoControl |
 
-## ビルドとテスト
+## Build and test
 
-Linux でもビルドできる（実行は Windows のみ）。`mise` で .NET 10 を入れる。
+It builds on Linux too (it runs only on Windows). Install .NET 10 with `mise`.
 
 ```sh
-# 単体 exe（self-contained, single file）→ out/muse-pair.exe
+# Single-file, self-contained exe → out/muse-pair.exe
 DOTNET_SYSTEM_NET_DISABLEIPV6=1 mise exec -- dotnet publish -c Release -o out
 
-# テスト用ハーネス（Linux で動く）→ test/hbin/Harness
+# Test harness (runs on Linux) → test/hbin/Harness
 cd test/Harness && DOTNET_SYSTEM_NET_DISABLEIPV6=1 mise exec -- dotnet build -c Release -o ../hbin
 ```
 
-`test/ref/` の Python は SDK 自身のコードを相手役にして C# 側を検証する（`cryptography` が要る。`test/pylib` に入れて `PYTHONPATH=pylib`）。
+The Python in `test/ref/` checks the C# side against the SDK's own code as the other party (needs `cryptography`;
+install it into `test/pylib` and use `PYTHONPATH=pylib`).
 
 ```sh
 cd test
 export DOTNET_ROOT=$HOME/.local/share/mise/dotnet-root MUSE_PAIR_STATE_DIR=$(mktemp -d)
-PYTHONPATH=pylib python3 ref/phone.py hbin/Harness           # ペアリング一式（SDK の pairing.py がスマホ役）
-PYTHONPATH=pylib python3 ref/phone.py hbin/Harness --hci     # 同じことを偽の HCI コントローラ越しに
-PYTHONPATH=pylib python3 ref/vm.py hbin/Harness --link       # Muse Link（SDK の noise パッケージが VM 役）
+PYTHONPATH=pylib python3 ref/phone.py hbin/Harness           # full pairing (the SDK's pairing.py plays the phone)
+PYTHONPATH=pylib python3 ref/phone.py hbin/Harness --hci     # the same through a fake HCI controller
+PYTHONPATH=pylib python3 ref/vm.py hbin/Harness --link       # Muse Link (the SDK's noise package plays the VM)
 ```
 
-`test/ref/sdk_pairing.py` と `test/ref/sdk_noise/` は SDK からのコピー（Apache-2.0）。
+`test/ref/sdk_pairing.py` and `test/ref/sdk_noise/` are copied from the SDK (Apache-2.0).
 
-## 分かったこと
+## What we learned
 
-### 1. Windows 標準の Bluetooth ではペアリングできない
+### 1. Windows' own Bluetooth can't pair
 
-- Muse アプリのガジェット追加は、名前が `MuseGadget` で始まるデバイスしか一覧に出さない。
-- WinRT の GATT サーバーは広告に PC 名を使い、名前を指定できない。
-- PC 名を変える案は却下（PC 全体に影響する）。ラジオ名の書き換え（6fea0fb）も効かず、元に戻した（cb2d6b2）。
+- The Muse app's add-gadget screen lists only devices whose name starts with `MuseGadget`.
+- The WinRT GATT server advertises the PC's name, and the name can't be set.
+- Renaming the PC was ruled out (it affects the whole PC). Renaming the radio (6fea0fb) didn't help either, and was
+  reverted (cb2d6b2).
 
-### 2. アダプタを WinUSB に移して HCI を直接叩く
+### 2. Move the adapter to WinUSB and drive HCI directly
 
-- 広告の中身を自分で決めるには、Windows の Bluetooth スタックからアダプタを取り上げて、自前の BLE スタックを動かすしかない。
-  必要なのは「広告 + 1 接続 + ATT/GATT サーバー」だけなので、ペリフェラル専用の最小実装で足りる。
-- Intel AX200 は通常ファームウェアで起動していれば（0xFC05 の variant 0x23）、WinUSB 越しにそのまま HCI が通る。
+- To control what is advertised, the only way is to take the adapter from Windows' Bluetooth stack and run a BLE
+  stack of our own. All that's needed is "advertise + one connection + an ATT/GATT server", so a minimal
+  peripheral-only implementation is enough.
+- An Intel AX200 booted into its operational firmware (variant 0x23 from 0xFC05) speaks HCI over WinUSB as is.
 
-### 3. Windows はアダプタを素直に止めてくれない
+### 3. Windows won't simply let go of the adapter
 
-- ドライバを差し替えても「再起動が必要」になり、WinUSB が実際には有効にならない（`WinUsb_Initialize` がエラー 0）。
-- `pnputil /disable-device` は「重要なシステム デバイスは無効にできません」で拒否。`/force` は次回再起動での無効化を予約するだけ。
-- DevNodeStatus に「無効化不可」のフラグ（0x2000）は立っておらず、子は `BTH\MS_*` の列挙子だけ。それでも拒否される。
-- **失敗談:** 切り替わっていないアダプタに対して「削除」を実行し、削除が保留（3010）になって Bluetooth が再起動まで使えなくなった。
-  以後、戻す処理は「実際に WinUSB になっているときだけ」動く（d27cd97）。
+- After swapping the driver, Windows asks for a restart, and WinUSB never actually starts
+  (`WinUsb_Initialize` fails with error 0).
+- `pnputil /disable-device` refuses: "critical system devices cannot be disabled". `/force` only schedules the
+  disable for the next restart.
+- DevNodeStatus doesn't have the "not disableable" flag (0x2000), and its only children are the `BTH\MS_*`
+  enumerators. It is refused anyway.
+- **What went wrong once:** we "removed" an adapter whose driver hadn't actually been switched; the remove stayed
+  pending (3010), and Bluetooth was gone until a restart. Since then, restoring acts only when the adapter really is
+  on WinUSB (d27cd97).
 
-### 4. 解決策: usbipd と同じくポートを入れ直す（022fad0）
+### 4. The fix: cycle the port, as usbipd does (022fad0)
 
-usbipd-win がデバイスを奪うときの手順をまねた。
+This copies what usbipd-win does to take a device.
 
-1. `CM_Query_And_Remove_SubTree` でスタックに外れてもらう（拒否されてもログに残して続行）
-2. `DiInstallDevice` で WinUSB（`winusb.inf`、独自のインターフェース GUID）を入れる
-3. `IOCTL_USB_HUB_CYCLE_PORT`（0x220444）でハブのポートを入れ直す。抜き差しと同じなのでどのドライバも拒否できない
-4. `CM_Setup_DevNode` で起こし、サービスが WinUSB になるまで待つ
+1. Ask the stack to let go with `CM_Query_And_Remove_SubTree` (if it is vetoed, log it and carry on)
+2. Install WinUSB with `DiInstallDevice` (`winusb.inf`, with an interface GUID of our own)
+3. Cycle the hub port with `IOCTL_USB_HUB_CYCLE_PORT` (0x220444). It is the same as unplugging, so no driver can
+   veto it
+4. Start it with `CM_Setup_DevNode` and wait until its service is WinUSB
 
-戻すときは逆に、最適なドライバ（`DiInstallDevice` に null）を入れてからポートを入れ直す。
-実機で、ペアリング成功後に Bluetooth も元どおり使えることを確認した。
+To restore, do the reverse: install the best driver (`DiInstallDevice` with null), then cycle the port.
+On real hardware, Bluetooth worked again as before after pairing.
 
-### 5. ペアリング後: Devices 一覧に出すには Muse Link での登録が要る
+### 5. After pairing: showing in the Devices list needs a Muse Link registration
 
-- ペアリングしただけでは、Muse アプリの Devices に出ない。
-- `wss://hatch.metaaivm.com/v1/noise?vm_id=...`（`fetch_vms` が返す VM ごとのトークンを Bearer）に WebSocket でつなぎ、
-  Noise XX のハンドシェイクのあと、制御ストリーム（`POST /api/gadget/control`）で `link.register` を送ると一覧に出る（`--connect`）。
+- Pairing alone doesn't make the PC show in the Muse app's Devices.
+- Connect a WebSocket to `wss://hatch.metaaivm.com/v1/noise?vm_id=...` (Bearer: the per-VM token from
+  `fetch_vms`), do the Noise XX handshake, then send `link.register` on the control stream
+  (`POST /api/gadget/control`), and it shows up (`--connect`).
 
-### 6. VM を起こす（wake）は、今はできない
+### 6. Waking the VM is not possible yet
 
-- `POST /vm/wake`（デバイストークン）は **401** `{"title":"Authentication Error"}`。
-- SDK の [PR #798](https://github.com/meta/muse-gadget-sdk/pull/798)（2026-12-16 マージ）に明記されている:
+- `POST /vm/wake` with a device token gives **401** `{"title":"Authentication Error"}`.
+- The SDK's [PR #798](https://github.com/meta/muse-gadget-sdk/pull/798) (merged 2026-12-16) says so plainly:
   > The server does not accept device tokens on `/vm/wake` yet, so devices currently get `401`/`403`
-  
-  SDK の wake 実装（[PR #715](https://github.com/meta/muse-gadget-sdk/pull/715)）は、サーバーが対応する日に備えて先に入っているだけ。
-- 寝ている VM には Muse Link もつながらない（`/v1/noise` の upgrade が **502**）。つなぎに行っても起きなかった（3 回試行）。
-- 関連 issue: [#529](https://github.com/meta/muse-gadget-sdk/issues/529)（fetch_vms は通るのに 502）、[#701](https://github.com/meta/muse-gadget-sdk/issues/701)（ガジェットがつながっていても VM が SUSPENDED になる。公式な起こし方を質問中）。
-- Web 版が使う `https://muse.ai/api/hatch/vm/wake` はブラウザのセッション Cookie（アカウント全体の権限）が要る。
-  SDK の範囲外なので使わない。デバイストークンでは 403（[#701 の報告](https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7606534602)）。
-- Webhook を受けてガジェットとして Muse に送る例（Cloudflare Worker の [MuseKnock](https://github.com/Code-Hex/MuseKnock)、SDK の [`pebble_ring_bridge.py`](https://github.com/meta/muse-gadget-sdk/blob/main/linux/examples/pebble_ring_bridge.py)）も、起きている VM にメッセージを送るだけで、
-  寝ている VM を起こす仕組みはない（届かなければ溜めて、あとで送り直す）。
 
-対応したかどうかは、[#701](https://github.com/meta/muse-gadget-sdk/issues/701) への返答か、SDK の `muse_api.py` / AGENTS.md の wake の説明の変化で分かるはず。
-対応したら `muse-pair --wake` で確かめられる。
+  The SDK's wake code ([PR #715](https://github.com/meta/muse-gadget-sdk/pull/715)) is there early, for the day
+  the server supports it.
+- A sleeping VM doesn't accept Muse Link either (the `/v1/noise` upgrade gives **502**). Connecting didn't wake it
+  (3 tries).
+- Related issues: [#529](https://github.com/meta/muse-gadget-sdk/issues/529) (502 although fetch_vms works),
+  [#701](https://github.com/meta/muse-gadget-sdk/issues/701) (the VM goes SUSPENDED even with a gadget connected;
+  asks for an official way to wake it).
+- The web app's `https://muse.ai/api/hatch/vm/wake` needs the browser session cookie (the whole account's
+  authority). It is outside the SDK, so we don't use it. A device token gets 403 there
+  ([reported in #701](https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7606534602)).
+- Examples that take a webhook and send it to Muse as a gadget ([MuseKnock](https://github.com/Code-Hex/MuseKnock)
+  on Cloudflare Workers, the SDK's
+  [`pebble_ring_bridge.py`](https://github.com/meta/muse-gadget-sdk/blob/main/linux/examples/pebble_ring_bridge.py))
+  also only send to an awake VM; they have no way to wake a sleeping one (undelivered messages are kept and sent
+  again later).
 
-### 7. 当面の回避策: Muse の定期タスク
+Whether the server supports it should show in an answer on
+[#701](https://github.com/meta/muse-gadget-sdk/issues/701), or in a change to the wake notes in the SDK's
+`muse_api.py` / AGENTS.md. Once it does, `muse-pair --wake` will tell.
 
-[#701 のコメント](https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7621778942)を参考に、
-Muse に口頭で「数分おきに、通知なしで見回る」定期タスクを組んでもらった。
+### 7. Stopgap: a Muse scheduled task
 
-- 実際の間隔は 8 分。VM は起きたままにはならないが、定期タスクがサーバー側から 8 分ごとに VM を起こす。
-  VM の中で待っている処理は、そのたびに動ける（寝ている間に溜まった仕事も、長くて 8 分ほどで片付く）。
-- 利用枠: 3 時間・約 22 回で週間使用率の表示（1% 刻み）は動かなかった。1 回あたり 0.045 ポイント未満。
-- VM の中で定期的に動くスクリプトは、VM が止まるのを防げない（5 秒おきに動いていても止まった）。
+Following [a comment on #701](https://github.com/meta/muse-gadget-sdk/issues/701#issuecomment-7621778942), we
+asked Muse, in conversation, to set up a scheduled task that "checks in every few minutes, without notifications".
 
-## 今後
+- The actual interval is 8 minutes. The VM doesn't stay awake, but the task wakes it from the server side every 8
+  minutes, so whatever waits inside the VM gets to run each time (work that piled up while it slept is done within
+  about 8 minutes).
+- Usage: over 3 hours and about 22 runs, the weekly usage display (in 1% steps) didn't move: under 0.045 points a
+  run.
+- A script running periodically inside the VM doesn't keep the VM from stopping (it stopped even with one running
+  every 5 seconds).
 
-- サーバーがデバイストークンでの wake を受け付けたら、`--wake` で確かめる。リフレッシュトークンは使うたびに回転するので、
-  別の場所で使うなら refresh は 1 回だけ試し、結果を必ず保存する。
-- トークンを伏せたままコピーして貼り付けられる GUI。
+## Next
 
-## ライセンス
+- Once the server accepts device tokens for wake, check with `--wake`. The refresh token rotates on every use, so
+  if it is used elsewhere, try a refresh only once and always save the result.
+- A GUI that copies tokens without showing them, for pasting.
 
-Apache License 2.0（[LICENSE](LICENSE)）。`test/ref/sdk_pairing.py` と `test/ref/sdk_noise/` は Muse Gadget SDK
-（Copyright (c) Meta Platforms, Inc. and affiliates.、Apache-2.0）から変更なしでコピーしたもの。
+## License
+
+Apache License 2.0 ([LICENSE](LICENSE)). `test/ref/sdk_pairing.py` and `test/ref/sdk_noise/` are copied unchanged
+from the Muse Gadget SDK (Copyright (c) Meta Platforms, Inc. and affiliates., Apache-2.0).
