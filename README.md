@@ -87,7 +87,7 @@ PYTHONPATH=pylib python3 ref/vm.py hbin/Harness --link       # Muse Link（SDK �
 
 - Muse アプリのガジェット追加は、名前が `MuseGadget` で始まるデバイスしか一覧に出さない。
 - WinRT の GATT サーバーは広告に PC 名を使い、名前を指定できない。
-- PC 名を変える案は却下（PC 全体に影響する）。ラジオ名の書き換え（772259c）も効かず、元に戻した（7666847）。
+- PC 名を変える案は却下（PC 全体に影響する）。ラジオ名の書き換え（6fea0fb）も効かず、元に戻した（cb2d6b2）。
 
 ### 2. アダプタを WinUSB に移して HCI を直接叩く
 
@@ -101,9 +101,9 @@ PYTHONPATH=pylib python3 ref/vm.py hbin/Harness --link       # Muse Link（SDK �
 - `pnputil /disable-device` は「重要なシステム デバイスは無効にできません」で拒否。`/force` は次回再起動での無効化を予約するだけ。
 - DevNodeStatus に「無効化不可」のフラグ（0x2000）は立っておらず、子は `BTH\MS_*` の列挙子だけ。それでも拒否される。
 - **失敗談:** 切り替わっていないアダプタに対して「削除」を実行し、削除が保留（3010）になって Bluetooth が再起動まで使えなくなった。
-  以後、戻す処理は「実際に WinUSB になっているときだけ」動く（f003b82）。
+  以後、戻す処理は「実際に WinUSB になっているときだけ」動く（d27cd97）。
 
-### 4. 解決策: usbipd と同じくポートを入れ直す（6f6ae0a）
+### 4. 解決策: usbipd と同じくポートを入れ直す（022fad0）
 
 usbipd-win がデバイスを奪うときの手順をまねた。
 
